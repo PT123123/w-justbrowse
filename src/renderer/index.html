@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src * data:; style-src 'self' 'unsafe-inline'">
+  <title>JustBrowse</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- ===== Chrome 区域（标签条 + 工具栏 + 附属面板） ===== -->
+  <div id="chrome">
+    <div id="titlebar">
+      <div id="tabstrip" role="tablist"></div>
+      <button id="btn-newtab" class="icon-btn" title="新建标签页 (Ctrl+T)">＋</button>
+      <div id="win-controls">
+        <button class="wc-btn" id="wc-min" title="最小化">─</button>
+        <button class="wc-btn" id="wc-max" title="最大化">▢</button>
+        <button class="wc-btn wc-close" id="wc-close" title="关闭">✕</button>
+      </div>
+    </div>
+
+    <div id="toolbar">
+      <button id="btn-back" class="icon-btn" title="后退 (Alt+←)">←</button>
+      <button id="btn-forward" class="icon-btn" title="前进 (Alt+→)">→</button>
+      <button id="btn-reload" class="icon-btn" title="刷新 (Ctrl+R)">⟳</button>
+      <div id="address-wrap">
+        <span id="addr-icon">🔒</span>
+        <input id="address" type="text" spellcheck="false" placeholder="搜索或输入网址" autocomplete="off">
+        <button id="btn-star" class="icon-btn" title="收藏此页 (Ctrl+D)">☆</button>
+        <div id="addr-dropdown" hidden></div>
+      </div>
+      <button id="btn-menu" class="icon-btn" title="菜单">⋮</button>
+    </div>
+
+    <!-- 页内查找条 -->
+    <div id="findbar" hidden>
+      <input id="find-input" type="text" placeholder="在页面中查找" spellcheck="false">
+      <span id="find-count"></span>
+      <button class="icon-btn" id="find-prev" title="上一个">↑</button>
+      <button class="icon-btn" id="find-next" title="下一个">↓</button>
+      <button class="icon-btn" id="find-close" title="关闭">✕</button>
+    </div>
+
+    <!-- 菜单下拉 -->
+    <div id="menu-panel" hidden>
+      <button class="menu-item" data-cmd="newtab">新建标签页 <span class="kbd">Ctrl+T</span></button>
+      <button class="menu-item" data-cmd="incognito">新建无痕标签页 <span class="kbd">Ctrl+Shift+T</span></button>
+      <div class="menu-sep"></div>
+      <button class="menu-item" data-cmd="bookmarks">书签</button>
+      <button class="menu-item" data-cmd="history">历史记录</button>
+      <button class="menu-item" data-cmd="downloads">下载内容</button>
+      <button class="menu-item" data-cmd="passwords">密码管理</button>
+      <button class="menu-item" data-cmd="scripts">脚本管理</button>
+      <button class="menu-item" data-cmd="sync">局域网同步 <span class="dot-badge">与手机互通</span></button>
+      <button class="menu-item" data-cmd="settings">设置</button>
+      <div class="menu-sep"></div>
+      <div class="menu-zoom">
+        <span>缩放</span>
+        <button class="icon-btn" id="zoom-out">－</button>
+        <span id="zoom-level">100%</span>
+        <button class="icon-btn" id="zoom-in">＋</button>
+        <button class="icon-btn" id="zoom-reset" title="重置缩放">⟲</button>
+      </div>
+      <div class="menu-sep"></div>
+      <button class="menu-item" data-cmd="about">关于 JustBrowse</button>
+      <button class="menu-item" data-cmd="quit">退出</button>
+    </div>
+
+    <div id="loading-bar" hidden></div>
+    <div id="toast-box"></div>
+  </div>
+
+  <!-- ===== 内容区：内部页 / web 区占位 ===== -->
+  <div id="content">
+    <div id="internal-page"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
