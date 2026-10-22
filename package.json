@@ -8,7 +8,7 @@
   "license": "MIT",
   "scripts": {
     "start": "electron .",
-    "smoke": "electron tools/smoke.js",
+    "smoke": "node tools/smoke.js",
     "test": "node test/protocol.test.js",
     "dist": "electron-builder --win"
   },

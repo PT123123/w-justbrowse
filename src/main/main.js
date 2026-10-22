@@ -3,16 +3,19 @@
  * JustBrowse PC 版主进程入口。
  *
  * 模块装配：
- *   DataStore/SecureStore（本地数据） → AdBlock（过滤） → UserScriptEngine（油猴）
- *   → TabManager（多标签壳） → DownloadManager → SyncController（局域网同步，与 Android 互通） → IPC
+ *   DataStore/SecureStore（本地数据，按空间分库） → AdBlock（过滤） → DarkMode（强制深色）
+ *   → UserScriptEngine（油猴） → TabManager（多标签壳 + 主空间/独立空间）→ SpaceLock（进独立空间的验证）
+ *   → DownloadManager → SyncController（局域网同步，与 Android 互通，只走主空间） → IPC
  */
 
 const { app, BrowserWindow, nativeTheme, session } = require('electron');
 const path = require('path');
 
-const { DataStore } = require('./store');
+const { DataStore, SPACE_MAIN, SPACE_PRIVATE } = require('./store');
 const { SecureStore } = require('./securestore');
+const { SpaceLock } = require('./spacelock');
 const { AdBlock } = require('./adblock/interceptor');
+const { DarkMode } = require('./darkmode/injector');
 const { UserScriptEngine } = require('./userscripts/engine');
 const { TabManager, HOME_URL } = require('./tabs');
 const { DownloadManager } = require('./downloads');
@@ -29,6 +32,7 @@ let win = null;
 let store = null;
 let tabManager = null;
 let sync = null;
+let dark = null;
 
 function createWindow() {
   const settings = store.settings.data;
@@ -77,6 +81,8 @@ function createWindow() {
       variant: store.settings.data.darkThemeVariant,
       shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
     });
+    // 深浅切换（含跟随系统时 OS 变了）→ 已打开的网页重新判定一次要不要反相
+    for (const t of tabManager?.tabs || []) if (t.view) dark.evaluate(t.view.webContents, true);
   });
 }
 
@@ -84,9 +90,12 @@ app.whenReady().then(() => {
   const userDataDir = app.getPath('userData');
   store = new DataStore(userDataDir);
   const secureStore = new SecureStore(userDataDir);
-  store.setPasswords(secureStore.load());
+  const spaceLock = new SpaceLock(userDataDir);
+  store.setPasswords(secureStore.load(SPACE_MAIN), SPACE_MAIN);
+  store.setPasswords(secureStore.load(SPACE_PRIVATE), SPACE_PRIVATE);
 
   const adblock = new AdBlock({ userDataDir, store });
+  dark = new DarkMode({ store });
   const userscripts = new UserScriptEngine({ store });
 
   tabManager = new TabManager({
@@ -94,13 +103,15 @@ app.whenReady().then(() => {
     store,
     adblock,
     userscripts,
+    dark,
     saveTabsFile: path.join(userDataDir, 'open-tabs.json'),
   });
 
   const downloads = new DownloadManager({ win: null, store, userDataDir });
-  // 持久会话挂下载监听
-  const mainSession = session.fromPartition('persist:main');
-  mainSession.on('will-download', (event, item, wc) => downloads.handle(event, item, wc));
+  // 两个持久会话都挂下载监听（下载历史全局共享，与 Android 一致）
+  for (const partition of ['persist:main', 'persist:private']) {
+    session.fromPartition(partition).on('will-download', (event, item, wc) => downloads.handle(event, item, wc));
+  }
 
   sync = new SyncController({
     store,
@@ -115,13 +126,16 @@ app.whenReady().then(() => {
   downloads.win = win;
   sync.setMainWindow(win);
 
-  registerIpc({ win, store, tabManager, sync, adblock, downloads, userscripts, secureStore });
+  registerIpc({ win, store, tabManager, sync, adblock, downloads, userscripts, secureStore, dark, spaceLock });
 
   win.webContents.once('did-finish-load', () => {
-    // 恢复上次未关闭的网页标签
+    // 提前问一次 Windows Hello 可用性并缓存，用户点独立空间时不用再等 PowerShell
+    spaceLock.checkHello().then((h) => console.log(`[space-lock] Hello ${h.state}: ${h.reason}`));
+
+    // 恢复上次未关闭的网页标签：冷启动停在主空间，只加载主空间的；
+    // 独立空间的那些先记着，等验证进来才建（没验证就不该有页面在跑）
     const tabsStore = new JsonStore(path.join(userDataDir, 'open-tabs.json'), { items: [] });
-    const urls = tabsStore.data.items.map((t) => t.url);
-    if (urls.length) tabManager.restoreTabs(urls);
+    if (tabsStore.data.items.length) tabManager.restoreTabs(tabsStore.data.items);
     else tabManager.createTab({ url: HOME_URL });
 
     // 冒烟测试钩子：JB_SMOKE=<png路径> 启动时自动截图退出
@@ -195,6 +209,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', async (e) => {
   if (store) store.flushAll();
+  tabManager?.flushTabs();
   if (sync && !sync._disposed) {
     e.preventDefault();
     sync._disposed = true;

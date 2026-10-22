@@ -6,6 +6,7 @@
  *   3. vault 加解密 — 与 Android VaultCipher.kt 双向互解（Node ⇄ 真实 JDK 实现）
  *   4. HTTP 同步端点 — /health /snapshot /pairing /push 全链路
  *   5. 广告过滤规则 / 油猴 @match 匹配
+ *   6. 独立空间验证锁（PIN 哈希参数、拦截与回落）
  *
  * 运行：npm test
  */
@@ -207,16 +208,16 @@ console.log('\n[4] 同步 HTTP 端点全链路');
     const store = tmpStore();
     store.saveBookmark({ url: 'https://pc.example.com', title: 'PC 页' });
     const server = new SyncServer({
-      port: 18765,
+      port: 28765,
       getSnapshot: () => buildSnapshot(store, { deviceId: 'pc-1', deviceName: 'TEST-PC' }),
       onRemoteSnapshot: (snap) => applySnapshot(store, snap, {}),
       log: () => {},
     });
     const port = await server.start();
-    assert.strictEqual(port, 18765);
+    assert.strictEqual(port, 28765);
 
     check('GET /health', async () => {
-      assert.ok(await client.healthCheck('127.0.0.1', 18765));
+      assert.ok(await client.healthCheck('127.0.0.1', 28765));
     });
 
     // 由于 check() 是同步的，这里直接内联异步断言
@@ -227,24 +228,24 @@ console.log('\n[4] 同步 HTTP 端点全链路');
     };
 
     await t('POST /pairing 错码 → 403 拒绝', async () => {
-      const r = await client.pair('127.0.0.1', 18765, { deviceId: 'd', deviceName: 'X', pairingCode: '000000' });
+      const r = await client.pair('127.0.0.1', 28765, { deviceId: 'd', deviceName: 'X', pairingCode: '000000' });
       assert.strictEqual(r.ok, false);
     });
 
     await t('POST /pairing 正确码 → ok', async () => {
-      const r = await client.pair('127.0.0.1', 18765, { deviceId: 'd', deviceName: 'X', pairingCode: server.pairingCode });
+      const r = await client.pair('127.0.0.1', 28765, { deviceId: 'd', deviceName: 'X', pairingCode: server.pairingCode });
       assert.strictEqual(r.ok, true);
     });
 
     await t('GET /snapshot 返回 SyncResponse 包装', async () => {
-      const snap = await client.pullSnapshot('127.0.0.1', 18765);
+      const snap = await client.pullSnapshot('127.0.0.1', 28765);
       assert.ok(snap);
       assert.strictEqual(snap.deviceId, 'pc-1');
       assert.strictEqual(snap.bookmarks[0].url, 'https://pc.example.com');
     });
 
     await t('POST /push 手机快照 → 服务端 LWW 合并', async () => {
-      const ok = await client.pushSnapshot('127.0.0.1', 18765, {
+      const ok = await client.pushSnapshot('127.0.0.1', 28765, {
         version: 1, deviceId: 'phone-1', deviceName: '手机', timestamp: Date.now(),
         bookmarks: [{ id: 'pb1', title: '手机书签', url: 'https://phone.example.com', folder: null, createdAt: 1, updatedAt: 999 }],
         history: [{ id: 'ph1', url: 'https://phone.example.com', title: '手机历史', visitedAt: 5, visitCount: 2 }],
@@ -256,7 +257,7 @@ console.log('\n[4] 同步 HTTP 端点全链路');
     });
 
     await t('拉取合并后能取到推送进来的数据', async () => {
-      const snap = await client.pullSnapshot('127.0.0.1', 18765);
+      const snap = await client.pullSnapshot('127.0.0.1', 28765);
       assert.ok(snap.bookmarks.some((b) => b.id === 'pb1'));
     });
 
@@ -314,6 +315,77 @@ console.log('\n[4] 同步 HTTP 端点全链路');
     assert.strictEqual(m.version, '0.2');
     assert.deepStrictEqual(m.grants, ['GM_setValue', 'GM_xmlhttpRequest']);
     assert.strictEqual(m.runAt, 'DOCUMENT_START');
+  });
+
+  // 6) 独立空间验证锁（SpaceLock，纯 Node，不碰系统弹窗）
+  const { SpaceLock, MIN_PIN_LENGTH, PBKDF2_ITERATIONS } = require('../src/main/spacelock');
+  async function acheck(name, fn) {
+    try { await fn(); passed++; console.log(`  ✓ ${name}`); }
+    catch (e) { console.error(`  ✗ ${name}\n    ${e.message}`); process.exitCode = 1; }
+  }
+
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jb-lock-'));
+  const LOCK_PIN = '24680';
+  const lock = new SpaceLock(lockDir);
+
+  await acheck('锁：没设过 PIN 时任何凭证都不放行', async () => {
+    assert.strictEqual(lock.privateConfigured, false);
+    const r = await lock.unlock({});
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.needPin, true);
+  });
+
+  await acheck('锁：PIN 太短被拒（Android 同规则：至少 4 位）', async () => {
+    assert.strictEqual(MIN_PIN_LENGTH, 4);
+    const r = await lock.setPin('123');
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(lock.privateConfigured, false);
+  });
+
+  await acheck('锁：落盘只有盐 + PBKDF2 哈希，明文不见了', async () => {
+    const r = await lock.setPin(LOCK_PIN);
+    assert.strictEqual(r.ok, true);
+    const raw = fs.readFileSync(path.join(lockDir, 'space-lock.json'), 'utf8');
+    assert.ok(!raw.includes(LOCK_PIN), 'PIN 明文出现在落盘文件里');
+    const d = JSON.parse(raw);
+    const salt = Buffer.from(d.pinSalt, 'base64');
+    assert.strictEqual(salt.length, 16);
+    // 与 Android PBEKeySpec(pin, salt, 210_000, 256) 逐参数对齐
+    assert.strictEqual(PBKDF2_ITERATIONS, 210_000);
+    assert.strictEqual(d.pinHash, crypto.pbkdf2Sync(LOCK_PIN, salt, 210_000, 32, 'sha256').toString('base64'));
+  });
+
+  await acheck('锁：错 PIN 拒、对 PIN 放，重启后仍能验（哈希持久化）', async () => {
+    assert.strictEqual((await lock.unlock({ pin: '00000' })).ok, false);
+    assert.strictEqual((await lock.unlock({ pin: LOCK_PIN })).ok, true);
+    const reopened = new SpaceLock(lockDir);
+    assert.strictEqual(reopened.privateConfigured, true);
+    assert.strictEqual((await reopened.unlock({ pin: LOCK_PIN })).ok, true);
+  });
+
+  await acheck('锁：改 PIN 必须先证明知道旧的（否则改 PIN 就是后门）', async () => {
+    const bad = await lock.setPin('13579', '99999');
+    assert.strictEqual(bad.ok, false);
+    assert.strictEqual((await lock.unlock({ pin: '13579' })).ok, false, '未通过的修改不该生效');
+    const good = await lock.setPin('13579', LOCK_PIN);
+    assert.strictEqual(good.ok, true);
+    assert.strictEqual((await lock.unlock({ pin: LOCK_PIN })).ok, false, '旧 PIN 应已失效');
+    assert.strictEqual((await lock.unlock({ pin: '13579' })).ok, true);
+  });
+
+  await acheck('锁：关 Hello 开关后系统验证直接回落 PIN，且不去调用 PowerShell', async () => {
+    lock.setHelloEnabled(false);
+    const r = await lock.unlock({ viaHello: true });
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.helloFailed, true);
+    assert.strictEqual(lock.hello.state, 'off');
+  });
+
+  await acheck('锁：关闭 PIN 锁要当前 PIN，关完不再拦', async () => {
+    assert.strictEqual((await lock.removePin('00000')).ok, false);
+    assert.strictEqual((await lock.removePin('13579')).ok, true);
+    assert.strictEqual(lock.privateConfigured, false);
+    fs.rmSync(lockDir, { recursive: true, force: true });
   });
 
   console.log(`\n测试结束：${passed} 项通过，exitCode=${process.exitCode || 0}`);

@@ -4,7 +4,12 @@
  *
  * 快照结构与 Android kotlinx.serialization 模型字段完全一致（camelCase）：
  * { version, deviceId, deviceName, timestamp, bookmarks[], history[], scripts[], settings{}, vault? }
+ *
+ * 同步固定读写主空间：独立空间的历史/Cookie/书签/密码不出本机
+ * （Android 端快照隐式取「当下所在空间」，PC 端把这条口子显式钉死）。
  */
+
+const { SPACE_MAIN } = require('../store');
 
 const { mergeBookmarks, mergeHistory, mergeScripts } = require('./lww');
 const vault = require('./vault');
@@ -65,11 +70,11 @@ function passwordToSync(p) {
  * @param opts { deviceId, deviceName, includeVault, passphrase }
  */
 function buildSnapshot(store, { deviceId, deviceName, includeVault = false, passphrase = null }) {
-  const recentHistory = store.listHistory(0).sort((a, b) => b.visitedAt - a.visitedAt).slice(0, 5000);
+  const recentHistory = store.listHistory(0, SPACE_MAIN).sort((a, b) => b.visitedAt - a.visitedAt).slice(0, 5000);
 
   let vaultBlob = null;
   if (includeVault && passphrase) {
-    const entries = store.listPasswords().map(passwordToSync);
+    const entries = store.listPasswords(SPACE_MAIN).map(passwordToSync);
     if (entries.length > 0) vaultBlob = vault.encrypt(entries, passphrase, deviceName);
   }
 
@@ -78,7 +83,7 @@ function buildSnapshot(store, { deviceId, deviceName, includeVault = false, pass
     deviceId,
     deviceName,
     timestamp: Date.now(),
-    bookmarks: store.listBookmarks().map(bookmarkToSync),
+    bookmarks: store.listBookmarks(SPACE_MAIN).map(bookmarkToSync),
     history: recentHistory.map(historyToSync),
     scripts: store.listScripts().map(scriptToSync),
     settings: {},
@@ -102,7 +107,7 @@ function applySnapshot(store, snapshot, { passphrase = null } = {}) {
   if (!snapshot || typeof snapshot !== 'object') return stats;
 
   // 书签
-  const bm = mergeBookmarks(store.listBookmarks().map(bookmarkToSync), snapshot.bookmarks || []);
+  const bm = mergeBookmarks(store.listBookmarks(SPACE_MAIN).map(bookmarkToSync), snapshot.bookmarks || []);
   for (const b of [...bm.toAddLocally, ...bm.toUpdateLocally]) {
     store.upsertBookmark({
       id: b.id,
@@ -112,26 +117,19 @@ function applySnapshot(store, snapshot, { passphrase = null } = {}) {
       faviconUrl: null,
       createdAt: b.createdAt,
       updatedAt: b.updatedAt,
-    });
+    }, SPACE_MAIN);
     stats.bookmarks++;
   }
 
   // 历史
-  const [historyToLocal] = mergeHistory(store.listHistory(0), snapshot.history || []);
+  const [historyToLocal] = mergeHistory(store.listHistory(0, SPACE_MAIN), snapshot.history || []);
   for (const h of historyToLocal) {
-    store.history.data.items.push({
-      id: h.id,
-      url: h.url,
-      title: h.title,
-      faviconUrl: store.history.data.items.find((x) => x.id === h.id)?.faviconUrl || null,
-      visitedAt: h.visitedAt,
-      visitCount: h.visitCount ?? 1,
-    });
+    store.upsertHistoryItem(h, SPACE_MAIN);
     stats.history++;
   }
   if (historyToLocal.length) {
-    store.pruneHistory();
-    store.history.saveSoon();
+    store.pruneHistory(SPACE_MAIN);
+    store.historyStore(SPACE_MAIN).saveSoon();
   }
 
   // 脚本
@@ -163,7 +161,7 @@ function applySnapshot(store, snapshot, { passphrase = null } = {}) {
       try {
         const entries = vault.decrypt(snapshot.vault, passphrase);
         for (const remote of entries) {
-          const existing = store.listPasswords().find((p) => p.id === remote.id);
+          const existing = store.listPasswords(SPACE_MAIN).find((p) => p.id === remote.id);
           if (!existing || remote.updatedAt > existing.updatedAt) {
             store.upsertPassword({
               id: remote.id,
@@ -173,7 +171,7 @@ function applySnapshot(store, snapshot, { passphrase = null } = {}) {
               password: remote.password,
               createdAt: remote.createdAt || 0,
               updatedAt: remote.updatedAt || 0,
-            });
+            }, SPACE_MAIN);
             stats.passwords++;
           }
         }

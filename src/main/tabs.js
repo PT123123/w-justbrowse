@@ -4,40 +4,58 @@
  *
  * - 内部页（jb://home、jb://settings…）无 WebContentsView，直接由 renderer 渲染
  * - renderer 通过 chrome:layout 通报 chrome 高度（含地址栏下拉展开），主进程据此排布 Web 视图
- * - Session：persist:main 持久浏览 / jb-incognito 无痕（不落历史）
- * - 广告拦截 / 图片开关 / DNT / UA 去 Electron 特征都在 session 层统一处理
+ * - 空间（对应 Android SpaceId）：全局一次切换，MAIN 主空间 / PRIVATE 独立空间。
+ *   两者的 Cookie、站点存储、历史、书签、密码、下载之外的一切浏览数据各自独立；
+ *   油猴脚本、广告过滤、UA、DNT、全局设置两个空间共用。切换不销毁标签，只换显示。
+ * - Session：persist:main 主空间 / persist:private 独立空间（都是持久的）/ jb-incognito 无痕（不落历史、不写盘）
+ * - 广告拦截 / 图片开关 / DNT / UA 去 Electron 特征 / 强制深色都在 session 与标签层统一处理
  */
 
 const path = require('path');
 const { WebContentsView, Menu, MenuItem, app, session: electronSession } = require('electron');
 const { EventEmitter } = require('events');
 
+const { SPACE_MAIN, SPACE_PRIVATE, SPACE_LABELS, normalizeSpace } = require('./store');
+
 const HOME_URL = 'jb://home';
 const INTERNAL_PREFIX = 'jb://';
 
+/** 空间 → Chromium 持久分区（Cookie/localStorage/缓存天然隔离） */
+const SPACE_PARTITION = { [SPACE_MAIN]: 'persist:main', [SPACE_PRIVATE]: 'persist:private' };
+
 let nextTabId = 1;
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 class TabManager extends EventEmitter {
-  constructor({ win, store, adblock, userscripts, saveTabsFile }) {
+  constructor({ win, store, adblock, userscripts, dark, saveTabsFile }) {
     super();
     this.win = win;
     this.store = store;
     this.adblock = adblock;
     this.userscripts = userscripts;
+    this.dark = dark;
     this.tabsFile = saveTabsFile;
-    /** tabs: 有序数组 { id, url, title, favicon, loading, incognito, view|null, muted } */
+    /** tabs: 有序数组 { id, url, title, favicon, loading, incognito, space, view|null, muted } */
     this.tabs = [];
     this.activeId = null;
     this.chromeHeight = 0;
-    this.mainSession = electronSession.fromPartition('persist:main');
+    /** 当前空间：每次冷启动回到主空间（与 Android SpaceController 一致） */
+    this.space = SPACE_MAIN;
+    this.lastActiveBySpace = {};
+    /** 属于别的空间、还没轮到建出来的标签：{ url, title, space }。没验证过就不加载页面 */
+    this.pendingRestore = { [SPACE_MAIN]: [], [SPACE_PRIVATE]: [] };
+    this.mainSession = electronSession.fromPartition(SPACE_PARTITION[SPACE_MAIN]);
+    this.privateSession = electronSession.fromPartition(SPACE_PARTITION[SPACE_PRIVATE]);
     this.incognitoSession = electronSession.fromPartition('jb-incognito');
-    this.setupSession(this.mainSession, { persist: true });
-    this.setupSession(this.incognitoSession, { persist: false });
+    this.setupSession(this.mainSession);
+    this.setupSession(this.privateSession);
+    this.setupSession(this.incognitoSession);
   }
 
   /** ===== session 层 ===== */
 
-  setupSession(sess, { persist }) {
+  setupSession(sess) {
     // UA 去 Electron 特征（对应 Android 端 UA 去 WebView 特征的处理思路）
     const ua = sess.getUserAgent().replace(/\s?Electron\/[\d.]+/g, '');
     sess.setUserAgent(ua);
@@ -65,16 +83,12 @@ class TabManager extends EventEmitter {
       const allowed = ['media', 'clipboard-sanitized-write', 'fullscreen', 'pointerLock'];
       callback(allowed.includes(permission));
     });
-
-    // 下载（persist 会话才落下载历史）
-    if (persist && this.onWillDownload) {
-      sess.on('will-download', (event, item, wc) => this.onWillDownload(event, item, wc));
-    }
   }
 
   /** ===== 标签生命周期 ===== */
 
-  createTab({ url = HOME_URL, background = false, incognito = false } = {}) {
+  createTab({ url = HOME_URL, background = false, incognito = false, space = this.space } = {}) {
+    const tabSpace = normalizeSpace(space);
     const tab = {
       id: nextTabId++,
       url,
@@ -82,15 +96,21 @@ class TabManager extends EventEmitter {
       favicon: null,
       loading: false,
       incognito,
+      space: tabSpace,
       view: null,
       muted: false,
     };
     this.tabs.push(tab);
     if (/^https?:/i.test(url) || url.startsWith('file:')) this.ensureView(tab);
-    if (!background) this.activate(tab.id);
+    // 不属于当前空间的标签一律留在后台：activate 会拒绝跨空间，切空间只能走 setSpace（那里才做验证）
+    if (!background && tabSpace === this.space) this.activate(tab.id);
     this.persistTabs();
     this.notify();
     return tab;
+  }
+
+  partitionFor(tab) {
+    return tab.incognito ? 'jb-incognito' : SPACE_PARTITION[tab.space];
   }
 
   ensureView(tab) {
@@ -101,21 +121,55 @@ class TabManager extends EventEmitter {
           contextIsolation: true,
           nodeIntegration: false,
           preload: path.join(__dirname, 'userscripts', 'gm-preload.js'),
-          partition: tab.incognito ? 'jb-incognito' : 'persist:main',
+          partition: this.partitionFor(tab),
           autoplayPolicy: 'no-user-gesture-required',
         },
       });
       tab.view = view;
       const wc = view.webContents;
       this.attachWebContents(tab, wc);
-      if (tab.url && tab.url !== 'about:blank' && !wc.getURL()) {
-        wc.loadURL(tab.url).catch(() => {});
-      }
-      this.win.contentView.addChildView(view);
       this.applySettingsToWebContents(wc);
-      this.layoutOne(tab);
+      // 关脚本的命令要在第一次导航之前发：命令会在帧建好时投递，页面脚本从头就没机会跑
+      const jsGate = this.applyJsSetting(tab);
+      if (tab.url && tab.url !== 'about:blank' && !wc.getURL()) {
+        const load = () => wc.loadURL(tab.url).catch(() => {});
+        // 这时渲染进程还没起来，命令的 ack 回不来（实测 3s 超时），导航最多陪它等 1.2s，不能把标签卡死
+        if (jsGate) Promise.race([jsGate, sleep(1200)]).then(load); else load();
+      }
+      // 只有当前标签才挂进窗口；后台标签等 activate 时再挂，避免一块没布局过的视图盖在页面上
+      if (tab.id === this.activeId) this.win.contentView.addChildView(view);
     }
     return tab.view;
+  }
+
+  /**
+   * 「启用 JavaScript」落地：Chromium 没有会话级开关，只能给标签挂 CDP。
+   * 命令是 Emulation.setScriptExecutionDisabled，本机 Chrome 130 的字段名叫 value
+   * （传旧文档里的 scriptExecutionDisabled 会被协议校验拒掉，而 wc.debugger 不透出 data 字段）。
+   * 代价：占用调试器 → 该标签开不了 DevTools；重新开启 = detach，覆盖立即失效。
+   */
+  applyJsSetting(tab) {
+    const wc = tab.view?.webContents;
+    if (!wc || wc.isDestroyed()) return null;
+    if (this.store.settings.data.javaScriptEnabled !== false) {
+      if (wc.debugger.isAttached()) { try { wc.debugger.detach(); } catch (_) { /* noop */ } }
+      return null;
+    }
+    if (wc.debugger.isAttached()) return null;
+    const t0 = Date.now();
+    try {
+      wc.debugger.attach('1.3');
+      return wc.debugger.sendCommand('Emulation.setScriptExecutionDisabled', { value: true })
+        .then(() => console.log(`[tabs] 关脚本已生效（标签 ${tab.id}，+${Date.now() - t0}ms）`))
+        .catch((e) => console.warn(`[tabs] 关脚本命令失败（标签 ${tab.id}）:`, e.message));
+    } catch (e) {
+      console.warn(`[tabs] 关闭脚本失败（标签 ${tab.id}）:`, e.message);
+      return null;
+    }
+  }
+
+  applyJsSettingEverywhere() {
+    for (const t of this.tabs) this.applyJsSetting(t);
   }
 
   attachWebContents(tab, wc) {
@@ -123,47 +177,57 @@ class TabManager extends EventEmitter {
     wc.on('did-stop-loading', () => {
       tab.loading = false;
       tab.url = wc.getURL() || tab.url;
+      this.dark.evaluate(wc, true);
       this.persistTabs();
       this.notify();
     });
     wc.on('did-navigate', (_, url) => {
       tab.url = url;
       if (!tab.incognito && /^https?:/i.test(url)) {
-        this.store.recordVisit(url, wc.getTitle?.() || url, tab.favicon);
+        this.store.recordVisit(url, wc.getTitle?.() || url, tab.favicon, tab.space);
       }
       this.notify();
     });
     wc.on('did-navigate-in-page', (_, url, isMainFrame) => {
       if (isMainFrame) {
         tab.url = url;
+        this.dark.evaluate(wc, false);
         this.notify();
       }
     });
     wc.on('page-title-updated', (_, title) => {
       tab.title = title;
       if (!tab.incognito && /^https?:/i.test(tab.url)) {
-        this.store.updateHistoryMeta(tab.url, { title });
+        this.store.updateHistoryMeta(tab.url, { title }, tab.space);
       }
       this.notify();
     });
     wc.on('page-favicon-updated', (_, icons) => {
       tab.favicon = icons?.length ? icons[icons.length - 1] : null;
       if (!tab.incognito && /^https?:/i.test(tab.url)) {
-        this.store.updateHistoryMeta(tab.url, { faviconUrl: tab.favicon });
+        this.store.updateHistoryMeta(tab.url, { faviconUrl: tab.favicon }, tab.space);
       }
       this.notify();
     });
     wc.on('did-fail-load', (_, code, desc, url, isMainFrame) => {
       if (isMainFrame && code !== -3 && /^https?:/i.test(url)) this.showErrorPage(tab, url, code, desc);
     });
-    wc.on('dom-ready', () => this.adblock.injectCosmetic(wc));
+    wc.on('dom-ready', () => {
+      this.adblock.injectCosmetic(wc);
+      this.dark.evaluate(wc, false);
+    });
     wc.on('enter-html-full-screen', () => this.emit('fullscreen', true));
     wc.on('leave-html-full-screen', () => this.emit('fullscreen', false));
     wc.on('found-in-page', (_, result) => this.emit('find-result', result));
     wc.on('cursor-changed', () => { /* noop */ });
     wc.setWindowOpenHandler(({ url: newUrl, disposition }) => {
       if (/^https?:/i.test(newUrl) || newUrl.startsWith('file:')) {
-        this.createTab({ url: newUrl, background: disposition === 'background-tab', incognito: tab.incognito });
+        this.createTab({
+          url: newUrl,
+          background: disposition === 'background-tab',
+          incognito: tab.incognito,
+          space: tab.space,
+        });
       }
       return { action: 'deny' };
     });
@@ -178,8 +242,17 @@ class TabManager extends EventEmitter {
   }
 
   showErrorPage(tab, url, code, desc) {
-    const html = `<!doctype html><meta charset="utf-8"><body style="font-family:system-ui,'Microsoft YaHei',sans-serif;background:#f6f7f9;color:#1f2329;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center;max-width:440px"><div style="font-size:52px">🌐</div><h2 style="margin:8px 0">无法访问此页面</h2><p style="color:#646a73;word-break:break-all">${escapeHtml(url)}</p><p style="color:#98a1b3;font-size:13px">错误码 ${code}：${escapeHtml(desc || '')}</p><p><a href="${escapeHtml(url)}" style="color:#3370ff;text-decoration:none;font-size:15px">重新加载</a></p></div></body>`;
+    const html = `<!doctype html><meta charset="utf-8"><body><div><div class="i">🌐</div><h2>无法访问此页面</h2><p class="u">${escapeHtml(url)}</p><p class="e">错误码 ${code}：${escapeHtml(desc || '')}</p><p><a href="${escapeHtml(url)}">重新加载</a></p></div><style>`
+      + 'body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#f6f7f9;color:#1f2329;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}'
+      + 'div{text-align:center;max-width:440px}.i{font-size:52px}h2{margin:8px 0}.u{color:#646a73;word-break:break-all}.e{color:#98a1b3;font-size:13px}'
+      + 'a{color:#3370ff;text-decoration:none;font-size:15px}'
+      + '@media (prefers-color-scheme:dark){body{background:#1b1d21;color:#e8eaed}.u{color:#a6adb8}a{color:#5c8dff}}</style></body>';
     tab.view?.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html)).catch(() => {});
+  }
+
+  /** 当前空间可见的标签（无痕标签跟着它所属的空间显示） */
+  visibleTabs() {
+    return this.tabs.filter((t) => t.space === this.space);
   }
 
   closeTab(id) {
@@ -192,7 +265,8 @@ class TabManager extends EventEmitter {
     }
     this.tabs.splice(idx, 1);
     if (this.activeId === id) {
-      const next = this.tabs[Math.min(idx, this.tabs.length - 1)];
+      const rest = this.visibleTabs();
+      const next = rest[Math.min(idx, rest.length - 1)] || rest[rest.length - 1];
       if (next) this.activate(next.id);
       else this.createTab({ url: HOME_URL });
       return;
@@ -204,9 +278,12 @@ class TabManager extends EventEmitter {
   activate(id) {
     const tab = this.tabs.find((t) => t.id === id);
     if (!tab) return;
+    // 跨空间一律不走这里：空间变更只认 setSpace，而 IPC 里的 space:switch 进独立空间前必过验证
+    if (tab.space !== this.space) return;
     this.activeId = id;
+    this.lastActiveBySpace[tab.space] = id;
     for (const t of this.tabs) {
-      if (t.view && t.id !== id) this.win.contentView.removeChildView(t.view);
+      if (t.view) this.win.contentView.removeChildView(t.view);
     }
     if (tab.view) {
       this.win.contentView.addChildView(tab.view);
@@ -215,6 +292,33 @@ class TabManager extends EventEmitter {
     }
     this.persistTabs();
     this.notify();
+  }
+
+  /**
+   * 切换空间：标签不销毁（另一空间的视图只是从窗口摘掉，页面状态保留）。
+   * 目标空间还没有标签时，给它开一个主页标签。
+   */
+  setSpace(space) {
+    const next = normalizeSpace(space);
+    if (next === this.space) return this.space;
+    this.space = next;
+    this.takePendingRestore(next);
+    const tabs = this.visibleTabs();
+    if (tabs.length) {
+      const remembered = tabs.find((t) => t.id === this.lastActiveBySpace[next]);
+      this.activate((remembered || tabs[tabs.length - 1]).id);
+    } else {
+      this.createTab({ url: HOME_URL });
+    }
+    return this.space;
+  }
+
+  /** 把上次属于这个空间、还没建出来的标签建出来（只有验证进来后才会有这一刻） */
+  takePendingRestore(space) {
+    const list = this.pendingRestore[space] || [];
+    this.pendingRestore[space] = [];
+    for (const { url } of list) this.createTab({ url, background: true, space });
+    if (list.length) this.persistTabs();
   }
 
   get active() {
@@ -237,7 +341,7 @@ class TabManager extends EventEmitter {
     if (target.startsWith(INTERNAL_PREFIX)) {
       // 切到内部页：隐藏 web 视图
       if (tab.view) this.win.contentView.removeChildView(tab.view);
-      tab.view?.stop?.();
+      tab.view?.webContents?.stop();
       tab.title = internalTitle(target);
       tab.favicon = null;
       this.notify();
@@ -289,7 +393,9 @@ class TabManager extends EventEmitter {
 
   toggleDevTools(id) {
     const wc = this.tabWebContents(id);
-    if (wc) wc.toggleDevTools();
+    if (!wc) return;
+    if (wc.debugger.isAttached()) return this.emit('command', 'devtools-blocked');
+    wc.toggleDevTools();
   }
 
   find(id, text, forward = true) {
@@ -302,10 +408,11 @@ class TabManager extends EventEmitter {
     if (wc) wc.stopFindInPage('clearSelection');
   }
 
+  /** 返回值是「到底填进去没有」：没有密码框、或该标签关了 JavaScript（executeJavaScript 跑不动）都是 false，UI 照着说 */
   fillPassword(id, entry) {
     const wc = this.tabWebContents(id);
-    if (!wc) return;
-    wc.executeJavaScript(`(() => {
+    if (!wc) return Promise.resolve(false);
+    return wc.executeJavaScript(`(() => {
       const pw = document.querySelector('input[type=password]');
       if (!pw) return false;
       const form = pw.closest('form');
@@ -319,11 +426,16 @@ class TabManager extends EventEmitter {
       pw.value = ${JSON.stringify(entry.password)};
       pw.dispatchEvent(new Event('input', { bubbles: true }));
       return true;
-    })()`).catch(() => {});
+    })()`).catch(() => false);
   }
 
   tabWebContents(id) {
     return this.tabs.find((t) => t.id === id)?.view?.webContents || null;
+  }
+
+  /** 由 webContents 的 id 反查标签（GM 桥用它确定调用方属于哪个空间 / 是否无痕） */
+  tabForWebContents(wcId) {
+    return this.tabs.find((t) => t.view?.webContents?.id === wcId) || null;
   }
 
   /** ===== 快捷键（web 视图内按键） ===== */
@@ -353,10 +465,10 @@ class TabManager extends EventEmitter {
   }
 
   cycleTab(delta) {
-    if (this.tabs.length < 2) return;
-    const idx = this.tabs.findIndex((t) => t.id === this.activeId);
-    const next = this.tabs[(idx + delta + this.tabs.length) % this.tabs.length];
-    this.activate(next.id);
+    const tabs = this.visibleTabs();
+    if (tabs.length < 2) return;
+    const idx = tabs.findIndex((t) => t.id === this.activeId);
+    this.activate(tabs[(idx + delta + tabs.length) % tabs.length].id);
   }
 
   /** ===== 右键菜单 ===== */
@@ -366,7 +478,7 @@ class TabManager extends EventEmitter {
     const add = (label, click, enabled = true) => menu.append(new MenuItem({ label, click, enabled }));
 
     if (params.linkURL) {
-      add('新标签页打开链接', () => this.createTab({ url: params.linkURL, background: true, incognito: tab.incognito }));
+      add('新标签页打开链接', () => this.createTab({ url: params.linkURL, background: true, incognito: tab.incognito, space: tab.space }));
       add('复制链接地址', () => require('electron').clipboard.writeText(params.linkURL));
       menu.append(new MenuItem({ type: 'separator' }));
     }
@@ -378,7 +490,7 @@ class TabManager extends EventEmitter {
     if (params.isEditable && params.misspelledWord === '' && params.inputFieldType !== 'none') {
       // 密码填充：本站点已存密码时提供入口
       const host = safeHost(tab.url);
-      const saved = host ? this.store.findPasswordsByOrigin(host) : [];
+      const saved = host ? this.store.findPasswordsByOrigin(host, tab.space) : [];
       if (saved.length && params.inputFieldType === 'password') {
         for (const entry of saved.slice(0, 3)) {
           add(`填充密码（${entry.username}）`, () => this.fillPassword(tab.id, entry));
@@ -389,16 +501,17 @@ class TabManager extends EventEmitter {
     }
     if (params.selectionText) {
       add('复制', () => require('electron').clipboard.writeText(params.selectionText), params.editFlags.canCopy);
-      add('在新标签页搜索', () => this.createTab({ url: this.searchUrl(params.selectionText), incognito: tab.incognito }));
+      add('在新标签页搜索', () => this.createTab({ url: this.searchUrl(params.selectionText), incognito: tab.incognito, space: tab.space }));
       menu.append(new MenuItem({ type: 'separator' }));
     }
     add('后退', () => this.goBack(tab.id), tab.view?.webContents.navigationHistory.canGoBack());
     add('前进', () => this.goForward(tab.id), tab.view?.webContents.navigationHistory.canGoForward());
     add('重新加载', () => this.reload(tab.id));
     menu.append(new MenuItem({ type: 'separator' }));
-    add('检查元素', () => {
-      tab.view?.webContents.inspectElement(params.x, params.y);
-    });
+    const wc = tab.view?.webContents;
+    if (wc && !wc.debugger.isAttached()) {
+      add('检查元素', () => wc.inspectElement(params.x, params.y));
+    }
     menu.popup({ window: this.win });
   }
 
@@ -431,15 +544,23 @@ class TabManager extends EventEmitter {
   /** ===== 通知 renderer / 持久化 ===== */
 
   notify() {
+    const tabCountBySpace = { [SPACE_MAIN]: 0, [SPACE_PRIVATE]: 0 };
+    for (const t of this.tabs) if (!t.incognito) tabCountBySpace[t.space] += 1;
+    // 待恢复的也算进去：徽标上「独立空间还有 N 个标签」要说得出没加载的那批
+    for (const [space, list] of Object.entries(this.pendingRestore)) tabCountBySpace[space] += list.length;
     const state = {
+      space: this.space,
+      spaceLabel: SPACE_LABELS[this.space],
+      tabCountBySpace,
       activeId: this.activeId,
-      tabs: this.tabs.map((t) => ({
+      tabs: this.visibleTabs().map((t) => ({
         id: t.id,
         url: t.url,
         title: t.title,
         favicon: t.favicon,
         loading: t.loading,
         incognito: t.incognito,
+        space: t.space,
         muted: !!t.muted,
         audible: !!t.audible,
         canBack: !!t.view?.webContents.navigationHistory.canGoBack(),
@@ -455,19 +576,29 @@ class TabManager extends EventEmitter {
     if (!this.tabsFile) return;
     const list = this.tabs
       .filter((t) => !t.incognito && /^https?:/i.test(t.url))
-      .map((t) => ({ url: t.url, title: t.title }));
+      .map((t) => ({ url: t.url, title: t.title, space: t.space }));
+    // 待恢复的那批不在 tabs 里，不带上就会被这次写入抹掉
+    for (const pending of Object.values(this.pendingRestore)) list.push(...pending);
     const { JsonStore } = require('./store');
     if (!this._tabsStore) this._tabsStore = new JsonStore(this.tabsFile, { items: [] });
     this._tabsStore.data.items = list;
     this._tabsStore.saveSoon();
   }
 
-  restoreTabs(urls) {
-    for (const url of urls.slice(0, 20)) {
-      this.createTab({ url, background: true, incognito: false });
+  flushTabs() {
+    this._tabsStore?.saveNow();
+  }
+
+  restoreTabs(entries) {
+    const items = entries.map((e) => (typeof e === 'string' ? { url: e } : e));
+    for (const { url, title, space } of items.slice(0, 20)) {
+      const s = normalizeSpace(space);
+      // 当前空间（冷启动即主空间）的标签立刻建；其他空间的先记着，验证进入时才加载
+      if (s === this.space) this.createTab({ url, background: true, incognito: false, space: s });
+      else this.pendingRestore[s].push({ url, title: title || url, space: s });
     }
-    if (!this.tabs.length || this.activeId === null) this.createTab({ url: HOME_URL });
-    if (!this.tabs.some((t) => t.id === this.activeId)) this.activate(this.tabs[0].id);
+    if (!this.visibleTabs().length) this.createTab({ url: HOME_URL });
+    else if (!this.visibleTabs().some((t) => t.id === this.activeId)) this.activate(this.visibleTabs()[0].id);
   }
 
   destroy() {

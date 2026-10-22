@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('jb', {
       'app:info', 'app:openExternal',
       'chrome:layout', 'win:minimize', 'win:maximize',
       'tabs:action', 'tabs:get',
+      'space:get', 'space:switch', 'space:lockStatus', 'space:setPin', 'space:removePin', 'space:setHello',
       'bookmarks:list', 'bookmarks:add', 'bookmarks:remove', 'bookmarks:isBookmarked',
       'history:list', 'history:remove', 'history:clear',
       'passwords:list', 'passwords:add', 'passwords:remove', 'passwords:reveal', 'passwords:fill',

@@ -15,9 +15,12 @@ JustBrowse 浏览器的 Windows 端 —— Electron 套壳实现，与 Android �
 | 密码管理 | Keystore 加密落盘 | 机器密钥文件 AES-GCM 落盘 |
 | 油猴脚本 | 自研 GM 桥（SharedPreferences 存值） | 隔离世界注入 + IPC GM 桥（JSON 存值） |
 | 广告过滤 | EasyList 子集 + CSS 注入 | 同一子集语义 + 同一份内置兜底规则 + 可拉取完整 EasyList |
-| 深色模式 | SYSTEM/LIGHT/DARK + AMOLED | 相同枚举 + `nativeTheme` |
+| 深色模式 | SYSTEM/LIGHT/DARK + AMOLED，默认跟随系统 | 相同枚举 + `nativeTheme`，**出厂默认 DARK**；另有「网页强制深色」（CSS 反相，两层：document-start 早期反相 + 智能判定），默认开 |
 | **局域网同步** | Ktor Server + NSD + LWW | **Node HTTP + mDNS(bonjour) + LWW（协议 1:1）** |
-| 独立空间 | PIN/生物识别 + 独立库 | 暂未实现（无痕标签页替代） |
+| **独立空间** | PIN/生物识别 + 独立库 + MULTI_PROFILE | **已实现**：`persist:private` 会话 + 独立历史/书签/密码库，脚本与广告过滤共享；进空间要验证（应用内 PIN：PBKDF2 21 万轮，明文不落盘；Windows Hello 走 PowerShell 桥，可用时在对话框里给按钮）；**冷启动恢复的独立空间标签在验证通过前一个都不加载**，切换与开新标签都不许跨空间 |
+| 「启用 JavaScript」 | `WebSettings.javaScriptEnabled` | 桌面端没有对应开关，改成给标签挂 CDP（`Emulation.setScriptExecutionDisabled {value:true}`）；关掉后 DevTools/密码填充/深色的智能判定让路，油猴脚本与广告过滤照旧 |
+
+空间与深色的设计取舍、与 Android 的三处有意差异、实测数字见 [docs/spaces-and-dark-mode.md](docs/spaces-and-dark-mode.md)。
 
 ## 数据互通（核心）
 
@@ -46,14 +49,19 @@ JustBrowse 浏览器的 Windows 端 —— Electron 套壳实现，与 Android �
 
 ## 开发
 
+入口统一走 [justfile](justfile)（`just --list` 看全部；实现仍在 npm scripts 里）：
+
 ```bash
-npm install          # 已配置 npmmirror（.npmrc），Electron 二进制走国内镜像
-npm start            # 启动浏览器
-npm test             # 协议兼容性测试（LWW / 快照 / vault / HTTP 端点 / 规则匹配）
-npm run dist         # 打包 NSIS 安装包（dist/JustBrowse-Setup-x.y.z.exe）
+just install         # 装依赖（已配置 npmmirror，.npmrc，Electron 二进制走国内镜像）
+just run             # 启动浏览器（直接跑源码，无需构建）
+just test            # 协议兼容性测试（LWW / 快照 / vault / HTTP 端点 / 规则匹配）
+just smoke           # 真环境验收（起真 Electron + CDP 驱动，量识别锁、Cookie/历史隔离与深色实拍）
+just dist            # 打包 NSIS 安装包（dist/JustBrowse-Setup-x.y.z.exe）
 ```
 
-冒烟测试（免手动）：
+真环境验收（`npm run smoke`，免手动）：起一个真实 Electron，`--user-data-dir` 指到临时沙箱，本地起站发「白底/黑底/开关」双臂页，用 CDP 通过 `jbi` 桥驱动，**81 项断言**逐条量数字并截图，产物落 `.smoke/<时间戳>/`（`results.json` + PNG + 主进程日志）。跑两轮进程：第二轮换新沙箱、预先钉好 PIN 与「上次开着的标签」，专测冷启动有没有把没验证过的独立空间页面加载出来。隐藏标签没有 CDP 页面目标，这类判定改看它自己落盘的分库历史；每条取证通道都配一条 control 自证，control 红就当场中止。识别锁这一路只走应用内 PIN 与 Hello 可用性查询，不会弹系统验证窗。跑完会比对 `%APPDATA%\JustBrowse` 的快照，沙箱没隔离住直接判失败。截图用 [tools/pngstats.js](tools/pngstats.js) 解像素，「黑不黑、字看不看得见」是数出来的不是看出来的。
+
+老的内嵌钩子（在应用进程内截图退出）仍然可用：
 
 ```bash
 # 启动即截图主页 + 同步页后退出
@@ -70,23 +78,31 @@ src/main/
   tabs.js             TabManager（WebContentsView 标签 + 快捷键 + 右键菜单 + 密码填充）
   store.js            JSON 数据存储（书签/历史/脚本/GM 值/设置，原子写入）
   securestore.js      密码落盘加密（机器密钥 + AES-GCM）
+  spacelock.js        独立空间验证锁（PIN：PBKDF2 盐+哈希；Windows Hello 经 PowerShell 桥）
   ipc.js              IPC 总线（渲染层 ↔ 主进程）
   downloads.js        下载管理
+  darkmode/           网页强制深色（document-start 早期反相 + 智能判定，照 Android DarkModeInjector）
   adblock/            EasyList 子集引擎 + webRequest 拦截 + CSS 注入
-  userscripts/        @match 解析 + GM 桥 preload（隔离世界注入）
+  userscripts/        @match 解析 + GM 桥 preload（隔离世界注入，兼负早期反相）
   sync/               局域网同步（server / client / mDNS 发现 / LWW / vault / 控制器）
 src/renderer/         chrome UI（标签条/地址栏/主页/历史/书签/密码/脚本/同步/设置/下载）
 assets/filters/       内置兜底过滤规则（与 Android DefaultRules 一致）
+tools/                真环境验收脚本（smoke.js + pngstats.js 像素取数）
 test/                 协议兼容性测试 + JDK↔Node vault 互解工具
+docs/                 同步协议、空间与深色模式设计记录
 ```
 
 ## 已知限制
 
 - `unsafeWindow`：Electron 双世界隔离下拿不到页面真实 `window`，提供的是隔离世界视图（Android 端为单世界，可直达）。
-- 「启用 JavaScript」开关只对之后新开的标签生效（Chromium 限制）。
+- 「启用 JavaScript」靠给标签挂 CDP（`Emulation.setScriptExecutionDisabled`，参数名是 `value`）实现：拨下去立刻对所有标签生效、拨回来也一样，但被挂上的那个标签**开不了开发者工具**，`executeJavaScript` 跑不动 → 密码自动填充填不进（如实报失败），强制深色的「站点本来就暗」智能判定失效（暗色站点会被反成浅底）。油猴脚本、广告过滤、早期反相样式都不受影响（走隔离世界与 `insertCSS`）。数字与边界见 [docs/spaces-and-dark-mode.md](docs/spaces-and-dark-mode.md#三启用-javascript-开关)。
 - DRM 视频（Netflix 等）需要 Widevine，未内置。
 - Android 端脚本是内存态（重启即空），PC 端是持久化的；从 PC 推送脚本到手机后，手机侧需保持进程存活才有效。
 - GM 值（GM_setValue 的数据）不在同步协议内，两端各自存储。
+- **同步固定读写主空间**：协议里没有空间字段，独立空间的历史/书签/密码不出本机（Android 端是「当前在哪个空间就同步哪个空间」，这点 PC 有意更严）。
+- 独立空间的 Windows Hello 只能「请求」，不能保证弹出：本机实测 `Available` 但 `RequestVerificationAsync` 60s 挂住、屏幕无窗口（非打包进程调 WinRT `UserConsentVerifier` 的不可靠处）。所以系统验证做成对话框里的可选按钮，应用内 PIN 才是必选路径。
+- PIN 忘了没有找回途径：只能删 `%APPDATA%\JustBrowse\space-lock.json` 解锁（数据不丢，锁没了）。
+- 强制深色是 CSS 反相：站点自己的半透明黑色遮罩会被反成浅灰（知乎登录弹窗那类），这是 CSS 方案的固有代价。
 
 ## 与 Android 端的协议变更记录
 

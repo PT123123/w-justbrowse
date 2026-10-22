@@ -151,10 +151,18 @@ class UserScriptEngine {
         clipboard.writeText(String(args.text ?? ''));
         return null;
       case 'GM_openInTab': {
-        const tab = tabManager.createTab({ url: String(args.url), background: args.active === false, incognito: false });
+        // 跟着调用方走：无痕标签开出来的还是无痕，独立空间的脚本不许把页面开回主空间
+        const from = tabManager.tabForWebContents(event.sender.id);
+        const tab = tabManager.createTab({
+          url: resolveTarget(String(args.url), from?.url),
+          background: args.active === false,
+          incognito: !!from?.incognito,
+          space: from?.space,
+        });
         return { tabId: tab.id };
       }
       case 'GM_notification': {
+        const from = tabManager.tabForWebContents(event.sender.id);
         const n = new Notification({
           title: String(args.title || script?.name || 'JustBrowse'),
           body: String(args.text || ''),
@@ -163,7 +171,9 @@ class UserScriptEngine {
         n.on('click', () => {
           win?.show();
           win?.focus();
-          if (args.onclickUrl) tabManager.createTab({ url: String(args.onclickUrl) });
+          if (args.onclickUrl) {
+            tabManager.createTab({ url: String(args.onclickUrl), incognito: !!from?.incognito, space: from?.space });
+          }
         });
         n.show();
         return null;
@@ -214,6 +224,15 @@ async function gmXhr(args) {
     return { ok: false, error: String(e.message || e) };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/** GM_openInTab 传相对地址时按调用页面解析；解析不了就原样交给标签层 */
+function resolveTarget(url, base) {
+  try {
+    return new URL(url, base).href;
+  } catch (_) {
+    return url;
   }
 }
 

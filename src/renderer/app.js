@@ -36,6 +36,9 @@ const ENGINE_LABEL = { GOOGLE: '谷歌', BING: '必应', DUCKDUCKGO: 'DuckDuckGo
 const state = {
   tabs: [],
   activeId: null,
+  space: 'MAIN',
+  spaceLock: null,
+  tabCountBySpace: { MAIN: 0, PRIVATE: 0 },
   settings: null,
   appInfo: null,
   history: [],
@@ -57,6 +60,158 @@ function applyTheme() {
   const dark = s?.themeMode === 'DARK' || (s?.themeMode === 'SYSTEM' && s?.shouldUseDarkColors);
   document.body.classList.toggle('dark', !!dark);
   document.body.classList.toggle('amoled', !!dark && s?.darkThemeVariant === 'AMOLED');
+}
+
+/** ===== 空间（主空间 / 独立空间） ===== */
+
+const isPrivateSpace = () => state.space === 'PRIVATE';
+const spaceName = () => (isPrivateSpace() ? '独立空间' : '主空间');
+
+function applySpace() {
+  document.body.classList.toggle('space-private', isPrivateSpace());
+  const pill = $('#btn-space');
+  pill.textContent = isPrivateSpace() ? '🔒 独立空间' : '主空间';
+  const other = isPrivateSpace() ? 'MAIN' : 'PRIVATE';
+  const needAuth = !isPrivateSpace() && needsSpaceAuth();
+  pill.title = isPrivateSpace()
+    ? `切回主空间（独立空间还有 ${state.tabCountBySpace.PRIVATE || 0} 个标签）`
+    : `切到独立空间（主空间还有 ${state.tabCountBySpace.MAIN || 0} 个标签）${needAuth ? ' · 需要验证' : ''}`;
+  pill.dataset.other = other;
+}
+
+/** 进独立空间要不要验证：设过 PIN，或开了可用的 Windows Hello */
+const needsSpaceAuth = () => {
+  const lock = state.spaceLock;
+  if (!lock) return false;
+  return lock.privateConfigured || (lock.helloEnabled && lock.hello.available);
+};
+
+/** Hello 用不了时怎么说：把原因摊开，别让人以为锁坏了 */
+function helloHint(lock) {
+  if (!lock.helloEnabled) return '设置里没开启 Windows Hello，用 PIN 进入。';
+  if (lock.hello.available) return '';
+  return `Windows Hello 用不了：${lock.hello.reason}。用 PIN 进入。`;
+}
+
+async function switchSpace(target) {
+  if (target === 'MAIN') {
+    const r = await jbi.invoke('space:switch', { target: 'MAIN' });
+    toast(`已切到${r.label}`);
+    return;
+  }
+  await enterPrivateSpace();
+}
+
+/**
+ * 进独立空间一律先弹对话框：PIN 是主路，Windows Hello 做成按钮（可用时才出现）。
+ * 与 Android 的差别说明：安卓的系统弹窗一定看得见，PC 上非打包进程调 UserConsentVerifier
+ * 不保证能弹出界面（本机实测：请求挂住到超时，屏幕没有窗口），
+ * 所以不在点按钮的瞬间替用户去等一个可能不来的系统框。
+ */
+async function enterPrivateSpace() {
+  const lock = await jbi.invoke('space:lockStatus', {});
+  state.spaceLock = lock;
+  return spaceLockDialog(lock, lock.privateConfigured ? 'unlock' : 'setup', helloHint(lock) || null);
+}
+
+$('#btn-space').onclick = (e) => switchSpace(e.currentTarget.dataset.other);
+
+/** ===== 独立空间验证对话框 ===== */
+
+function spaceLockDialog(lock, mode, note) {
+  const mask = el('div', 'modal-mask space-lock-dialog');
+  mask.dataset.mode = mode;
+  const modal = el('div', 'modal');
+  modal.appendChild(el('h3', '', mode === 'setup' ? '第一次进独立空间：先设一个 PIN' : '进入独立空间'));
+  modal.appendChild(el('p', 'muted', mode === 'setup'
+    ? `独立空间有自己的历史、Cookie 和书签，进来要验证。设个至少 ${lock.minPinLength} 位的 PIN；忘了没法找回，只能重设。`
+    : '独立空间有自己的历史、Cookie 和书签，进来要验证。'));
+  if (note) modal.appendChild(el('p', 'muted lock-note', note));
+
+  const err = el('p', 'lock-error');
+  err.id = 'lock-error';
+  err.style.cssText = 'color:var(--danger);margin:6px 0 0;min-height:1em';
+  modal.appendChild(err);
+
+  const pin = el('input');
+  pin.id = 'lock-pin';
+  pin.type = 'password';
+  pin.placeholder = `PIN（至少 ${lock.minPinLength} 位）`;
+  pin.style.cssText = 'width:100%;height:42px;font-size:18px;letter-spacing:4px;text-align:center;margin-top:8px;user-select:text';
+  modal.appendChild(pin);
+
+  let pin2 = null;
+  if (mode === 'setup') {
+    pin2 = el('input');
+    pin2.id = 'lock-pin2';
+    pin2.type = 'password';
+    pin2.placeholder = '再输一遍确认';
+    pin2.style.cssText = pin.style.cssText + ';margin-top:8px';
+    modal.appendChild(pin2);
+  }
+
+  const row = el('div', 'row');
+  row.style.marginTop = '12px';
+  const cancel = el('button', 'btn ghost', '取消');
+  cancel.onclick = () => mask.remove();
+  const submit = el('button', 'btn', mode === 'setup' ? '设好并进入' : '进入');
+  submit.id = 'lock-submit';
+  row.appendChild(cancel);
+
+  if (lock.helloEnabled && lock.hello.available) {
+    const hello = el('button', 'btn ghost', '用 Windows Hello 验证');
+    hello.id = 'lock-hello';
+    hello.onclick = async () => {
+      hello.disabled = true;
+      hello.textContent = '等待系统验证…';
+      const r = await jbi.invoke('space:switch', { target: 'PRIVATE', viaHello: true });
+      if (!mask.isConnected) return; // 用户已经关了对话框，迟到的结果不用再嚷
+      hello.disabled = false;
+      hello.textContent = '用 Windows Hello 验证';
+      if (!r.denied) { mask.remove(); toast(`已切到${r.label}`); return; }
+      err.textContent = `${r.error || '验证没过'}；改用 PIN。`;
+    };
+    row.appendChild(hello);
+  }
+  row.appendChild(submit);
+  modal.appendChild(row);
+  mask.appendChild(modal);
+  mask.onclick = (e) => { if (e.target === mask) mask.remove(); };
+  document.body.appendChild(mask);
+  setTimeout(() => pin.focus(), 50);
+
+  async function go() {
+    submit.disabled = true;
+    err.textContent = '验证中…';
+    let fail = null;
+    try {
+      if (mode === 'setup') {
+        if (pin.value.length < lock.minPinLength) fail = `PIN 至少 ${lock.minPinLength} 位`;
+        else if (pin.value !== pin2.value) fail = '两次输入不一样';
+        else {
+          const s = await jbi.invoke('space:setPin', { pin: pin.value });
+          if (!s.ok) fail = s.error;
+        }
+      }
+      if (!fail) {
+        const r = await jbi.invoke('space:switch', { target: 'PRIVATE', pin: pin.value });
+        if (r.denied) fail = r.error || 'PIN 错误，请重试';
+        else {
+          state.spaceLock = await jbi.invoke('space:lockStatus', {});
+          mask.remove();
+          toast(`已切到${r.label}`);
+        }
+      }
+    } catch (e) {
+      fail = `出错了：${e.message}`;
+    } finally {
+      submit.disabled = false;
+      if (fail) err.textContent = fail; else if (mask.isConnected) err.textContent = '';
+    }
+  }
+
+  submit.onclick = go;
+  for (const input of [pin, pin2]) if (input) input.onkeydown = (e) => { if (e.key === 'Enter') go(); };
 }
 
 /** ===== 布局上报（主进程据此摆放 WebContentsView） ===== */
@@ -390,6 +545,10 @@ function renderHome(page) {
   if (t?.incognito) {
     page.appendChild(el('div', 'incognito-banner', '🕶 无痕浏览：不会保存历史记录，下载与书签仍会保留'));
   }
+  if (isPrivateSpace()) {
+    page.appendChild(el('div', 'space-banner',
+      '🔒 独立空间：历史记录、Cookie 与站点数据、书签、密码都单独保存，油猴脚本和广告过滤照常生效；这里的数据不参与局域网同步，也不会随关闭消失。'));
+  }
 
   const search = el('div', 'home-search');
   const input = el('input');
@@ -443,7 +602,7 @@ function fmtDate(ts) {
 }
 
 function renderHistoryPage(page) {
-  page.appendChild(el('h1', '', '历史记录'));
+  page.appendChild(el('h1', '', `历史记录 · ${spaceName()}`));
   const actions = el('div', 'row');
   const search = el('input');
   search.placeholder = '搜索历史…';
@@ -459,7 +618,9 @@ function renderHistoryPage(page) {
   actions.appendChild(search);
   actions.appendChild(clearBtn);
   page.appendChild(actions);
-  page.appendChild(el('p', 'muted', '局域网同步只合并不删除：清空本机不会删除手机上的历史。'));
+  page.appendChild(el('p', 'muted', isPrivateSpace()
+    ? '独立空间的记录只存在本机这一库里，不参与局域网同步；同步只合并不删除，清空本机不会删除手机上的历史。'
+    : '局域网同步只合并不删除：清空本机不会删除手机上的历史。独立空间另有一份历史，不参与同步。'));
 
   const listBox = el('div', 'card');
   listBox.style.marginTop = '14px';
@@ -496,7 +657,7 @@ function renderHistoryPage(page) {
 /** ===== 书签页 ===== */
 
 function renderBookmarksPage(page) {
-  page.appendChild(el('h1', '', '书签'));
+  page.appendChild(el('h1', '', `书签 · ${spaceName()}`));
   const card = el('div', 'card');
   page.appendChild(card);
   if (!state.bookmarks.length) {
@@ -523,7 +684,7 @@ function renderBookmarksPage(page) {
 /** ===== 密码页 ===== */
 
 function renderPasswordsPage(page) {
-  page.appendChild(el('h1', '', '密码管理'));
+  page.appendChild(el('h1', '', `密码管理 · ${spaceName()}`));
   page.appendChild(el('p', 'muted', '本机加密存储；同步时以「口令派生密钥」整体加密传输（见局域网同步页）。在网页密码输入框右键可快速填充。'));
 
   // 新增表单
@@ -559,7 +720,9 @@ function renderPasswordsPage(page) {
     fill.title = '在当前网页的密码框中填充';
     fill.onclick = async () => {
       const ok = await jbi.invoke('passwords:fill', p.id);
-      toast(ok ? '已填充到当前页面' : '当前不是网页标签，无法填充', !ok);
+      // 填不进去的原因得说清：关了 JavaScript 时页面脚本根本不跑，光说「当前不是网页标签」会把人引偏
+      toast(ok ? '已填充到当前页面'
+        : state.settings.javaScriptEnabled === false ? '这个标签关了 JavaScript，填不进去（设置里可以重新打开）' : '当前页面没有可填的密码框（或不是网页标签）', !ok);
     };
     const reveal = el('button', 'btn ghost', '显示');
     reveal.onclick = async () => {
@@ -601,7 +764,7 @@ function renderScriptsPage(page) {
   };
   actions.appendChild(importBtn);
   page.appendChild(actions);
-  page.appendChild(el('p', 'muted', '与 Android 端共享同一套 Greasemonkey 子集：@match/@include/@exclude/@grant/@run-at，GM_* API 由主进程代为执行。'));
+  page.appendChild(el('p', 'muted', '与 Android 端共享同一套 Greasemonkey 子集：@match/@include/@exclude/@grant/@run-at，GM_* API 由主进程代为执行。这一份脚本库对主空间和独立空间都生效。'));
 
   const listCard = el('div', 'card');
   page.appendChild(listCard);
@@ -657,6 +820,7 @@ async function showScriptSource(s) {
 function renderSyncPage(page) {
   page.appendChild(el('h1', '', '局域网同步'));
   page.appendChild(el('p', 'muted', '手机与电脑连同一个 Wi-Fi 即可互通书签 / 历史 / 脚本 / 密码。协议与 Android 版完全一致（mDNS 发现 + JSON 快照 + LWW 合并）。'));
+  page.appendChild(el('p', 'muted', '同步固定读写主空间：独立空间的历史、Cookie、书签、密码不会经由这里发到手机上。'));
 
   const statusCard = el('div', 'card');
   page.appendChild(statusCard);
@@ -822,6 +986,20 @@ function renderSettingsPage(page) {
   page.appendChild(el('h1', '', '设置'));
   const s = state.settings;
 
+  const mkSwitch = (card, label, key, note) => {
+    const row = el('div', 'row');
+    row.style.margin = '8px 0';
+    const left = el('div', 'grow');
+    left.appendChild(el('div', '', label));
+    if (note) left.appendChild(el('div', 'muted', note));
+    row.appendChild(left);
+    const sw = el('label', 'switch');
+    sw.innerHTML = `<input type="checkbox" ${s[key] ? 'checked' : ''}><span class="track"></span>`;
+    sw.querySelector('input').onchange = (e) => setSetting(key, e.target.checked);
+    row.appendChild(sw);
+    card.appendChild(row);
+  };
+
   // 外观
   const themeCard = el('div', 'card');
   themeCard.innerHTML = `<h2 style="margin-top:0">外观</h2>`;
@@ -842,24 +1020,13 @@ function renderSettingsPage(page) {
   };
   mk('主题模式', 'themeMode', [['SYSTEM', '跟随系统'], ['LIGHT', '浅色'], ['DARK', '深色']]);
   mk('深色变体', 'darkThemeVariant', [['DEFAULT', '默认'], ['AMOLED', '纯黑（OLED）']]);
+  mkSwitch(themeCard, '网页强制深色', 'forceDarkPages',
+    '浅色主题时不生效。切主题或改这里的开关，已打开的网页会立刻重新判定（站点自带深色配色、或页面背景本来就是黑的，会放过它）');
   page.appendChild(themeCard);
 
   // 搜索与浏览
   const browseCard = el('div', 'card');
   browseCard.innerHTML = `<h2 style="margin-top:0">搜索与浏览</h2>`;
-  const mkSwitch = (card, label, key, note) => {
-    const row = el('div', 'row');
-    row.style.margin = '8px 0';
-    const left = el('div', 'grow');
-    left.appendChild(el('div', '', label));
-    if (note) left.appendChild(el('div', 'muted', note));
-    row.appendChild(left);
-    const sw = el('label', 'switch');
-    sw.innerHTML = `<input type="checkbox" ${s[key] ? 'checked' : ''}><span class="track"></span>`;
-    sw.querySelector('input').onchange = (e) => setSetting(key, e.target.checked);
-    row.appendChild(sw);
-    card.appendChild(row);
-  };
   const engRow = el('div', 'row');
   engRow.style.margin = '8px 0';
   engRow.appendChild(el('span', 'grow', '默认搜索引擎'));
@@ -889,7 +1056,7 @@ function renderSettingsPage(page) {
   zoomRow.appendChild(zoomLabel);
   browseCard.appendChild(zoomRow);
 
-  mkSwitch(browseCard, '启用 JavaScript', 'javaScriptEnabled', '关闭后对新打开的标签页生效');
+  mkSwitch(browseCard, '启用 JavaScript', 'javaScriptEnabled', '关掉后所有标签页都不执行网页脚本；油猴脚本、广告过滤、网页强制深色照旧，但该标签打不开开发者工具，密码自动填充与「站点本来就暗」的智能判定用不了');
   mkSwitch(browseCard, '载入图片', 'loadImages');
   mkSwitch(browseCard, 'Do Not Track', 'doNotTrack', '向网站发送「请勿追踪」请求头');
   page.appendChild(browseCard);
@@ -907,11 +1074,11 @@ function renderSettingsPage(page) {
 
   // 数据
   const dataCard = el('div', 'card');
-  dataCard.innerHTML = '<h2 style="margin-top:0">数据</h2>';
+  dataCard.innerHTML = `<h2 style="margin-top:0">数据 · ${spaceName()}</h2>`;
   const clearRow = el('div', 'row');
-  const clearAll = el('button', 'btn danger', '清空本机历史记录');
+  const clearAll = el('button', 'btn danger', `清空「${spaceName()}」历史记录`);
   clearAll.onclick = async () => {
-    if (confirm('确定清空本机全部历史？（不影响手机端）')) {
+    if (confirm(`确定清空「${spaceName()}」的全部历史？（不影响另一个空间，也不影响手机端）`)) {
       await jbi.invoke('history:clear', {});
       await refreshData();
       toast('已清空');
@@ -921,7 +1088,156 @@ function renderSettingsPage(page) {
   dataCard.appendChild(clearRow);
   page.appendChild(dataCard);
 
+  // 独立空间的验证锁
+  const spaceCard = el('div', 'card');
+  spaceCard.id = 'space-lock-card';
+  page.appendChild(spaceCard);
+  renderSpaceLockCard();
+
   renderAdblockCard();
+}
+
+/** ===== 独立空间验证锁（设置页） ===== */
+
+async function renderSpaceLockCard() {
+  const card = $('#space-lock-card');
+  if (!card) return;
+  const lock = state.spaceLock = await jbi.invoke('space:lockStatus', {});
+  card.innerHTML = '<h2 style="margin-top:0">独立空间</h2>';
+
+  const st = el('div', 'muted');
+  st.dataset.helloState = lock.hello.state;
+  st.dataset.pinConfigured = String(lock.privateConfigured);
+  const helloLine = lock.helloEnabled
+    ? `Windows Hello：${lock.hello.available ? '可用' : '不可用'} —— ${esc(lock.hello.reason)}`
+    : 'Windows Hello：已关闭（下面开关可以再打开）';
+  st.innerHTML = `${lock.privateConfigured
+    ? 'PIN 已设置：每次进独立空间都要输一遍，回到主空间不用；冷启动总在主空间。'
+    : '还没设 PIN：没开 Windows Hello 的话，第一次进独立空间会让你设一个。'}<br>${helloLine}`;
+  card.appendChild(st);
+
+  const helloRow = el('div', 'row');
+  helloRow.style.margin = '10px 0 4px';
+  helloRow.appendChild(el('div', 'grow', '<div>用 Windows Hello 验证</div><div class="muted">可用时验证对话框里多一个按钮，点它走系统 PIN / 指纹 / 人脸；不点就用下面的 PIN</div>'));
+  const sw = el('label', 'switch');
+  sw.innerHTML = `<input type="checkbox" ${lock.helloEnabled ? 'checked' : ''}><span class="track"></span>`;
+  sw.querySelector('input').onchange = async (e) => {
+    state.spaceLock = await jbi.invoke('space:setHello', { enabled: e.target.checked });
+    await renderSpaceLockCard();
+  };
+  helloRow.appendChild(sw);
+  card.appendChild(helloRow);
+
+  const btnRow = el('div', 'row');
+  btnRow.style.marginTop = '8px';
+  const pinBtn = el('button', 'btn ghost', lock.privateConfigured ? '修改 PIN' : '设置 PIN');
+  pinBtn.onclick = () => pinDialog(lock);
+  btnRow.appendChild(pinBtn);
+  if (lock.privateConfigured) {
+    const rmBtn = el('button', 'btn ghost', '关闭 PIN 锁');
+    rmBtn.onclick = () => removePinDialog(lock);
+    btnRow.appendChild(rmBtn);
+  }
+  const recheck = el('button', 'btn ghost', '重新检测 Windows Hello');
+  recheck.onclick = async () => {
+    recheck.disabled = true;
+    recheck.textContent = '检测中…';
+    state.spaceLock = await jbi.invoke('space:lockStatus', { force: true });
+    await renderSpaceLockCard();
+  };
+  btnRow.appendChild(recheck);
+  card.appendChild(btnRow);
+}
+
+/** 一个口令输入的小弹窗，字段由 specs 决定；onOk 返回 {ok,error} 或 {ok,toast} */
+function pinModal({ title, note, specs, okLabel, onOk, after }) {
+  const mask = el('div', 'modal-mask');
+  const modal = el('div', 'modal');
+  modal.appendChild(el('h3', '', title));
+  if (note) modal.appendChild(el('p', 'muted', note));
+  const err = el('p');
+  err.id = 'pinmodal-error';
+  err.style.cssText = 'color:var(--danger);margin:6px 0 0;min-height:1em';
+  modal.appendChild(err);
+  const inputs = specs.map((s, idx) => {
+    const i = el('input');
+    i.id = `pinmodal-${idx}`;
+    i.type = 'password';
+    i.placeholder = s.placeholder;
+    i.style.cssText = 'width:100%;height:40px;font-size:17px;letter-spacing:4px;text-align:center;margin-top:8px;user-select:text';
+    modal.appendChild(i);
+    return i;
+  });
+  const row = el('div', 'row');
+  row.style.marginTop = '12px';
+  const cancel = el('button', 'btn ghost', '取消');
+  cancel.onclick = () => mask.remove();
+  const ok = el('button', 'btn', okLabel);
+  ok.id = 'pinmodal-ok';
+  row.appendChild(cancel);
+  row.appendChild(ok);
+  modal.appendChild(row);
+  mask.appendChild(modal);
+  mask.onclick = (e) => { if (e.target === mask) mask.remove(); };
+  document.body.appendChild(mask);
+  setTimeout(() => inputs[0].focus(), 50);
+
+  async function go() {
+    ok.disabled = true;
+    err.textContent = '处理中…';
+    let fail = null;
+    try {
+      const r = await onOk(inputs.map((i) => i.value));
+      if (r && !r.ok) fail = r.error || '没成功';
+      else {
+        mask.remove();
+        if (r && r.toast) toast(r.toast);
+        if (after) await after();
+      }
+    } catch (e) {
+      fail = `出错了：${e.message}`;
+    } finally {
+      ok.disabled = false;
+      if (fail) err.textContent = fail; else if (mask.isConnected) err.textContent = '';
+    }
+  }
+  ok.onclick = go;
+  for (const i of inputs) i.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+}
+
+function pinDialog(lock) {
+  const specs = [];
+  if (lock.privateConfigured) specs.push({ placeholder: '原 PIN' });
+  specs.push({ placeholder: `新 PIN（至少 ${lock.minPinLength} 位）` }, { placeholder: '再输一遍确认' });
+  pinModal({
+    title: lock.privateConfigured ? '修改独立空间 PIN' : '设置独立空间 PIN',
+    note: lock.privateConfigured
+      ? '改完下次进独立空间就用新 PIN；忘了没法找回。'
+      : `至少 ${lock.minPinLength} 位；口令只存随机盐 + PBKDF2 哈希，明文不落盘，忘了没法找回。`,
+    specs,
+    okLabel: '保存',
+    onOk: async ([current, next, again]) => {
+      if (next.length < lock.minPinLength) return { ok: false, error: `PIN 至少 ${lock.minPinLength} 位` };
+      if (next !== again) return { ok: false, error: '两次输入不一样' };
+      const r = await jbi.invoke('space:setPin', { pin: next, currentPin: current || null });
+      return r.ok ? { ok: true, toast: 'PIN 已保存' } : r;
+    },
+    after: renderSpaceLockCard,
+  });
+}
+
+function removePinDialog(lock) {
+  pinModal({
+    title: '关闭 PIN 锁',
+    note: '关闭后独立空间不再要 PIN。如果 Windows Hello 开着，进空间仍会走系统验证。',
+    specs: [{ placeholder: '当前 PIN' }],
+    okLabel: '关闭 PIN 锁',
+    onOk: async ([pin]) => {
+      const r = await jbi.invoke('space:removePin', { pin });
+      return r.ok ? { ok: true, toast: 'PIN 锁已关闭' } : r;
+    },
+    after: renderSpaceLockCard,
+  });
 }
 
 function renderAdblockCard() {
@@ -1029,6 +1345,8 @@ function renderAboutPage(page) {
       <li>书签 / 历史 / 脚本 / 密码 — 局域网同步（同一协议：_shellsync._tcp + JSON 快照 + LWW 合并）</li>
       <li>密码同步使用相同口令加密 vault，两端一致即可互解</li>
       <li>油猴脚本与广告过滤规则语义一致，可互相推送</li>
+      <li>主空间 / 独立空间：Cookie、站点数据、历史、书签、密码各一份，脚本与过滤规则共用（同 Android 版）</li>
+      <li>深色主题为默认值，浅色网页会自动反相成深色（设置 → 外观 → 网页强制深色）</li>
     </ul>`));
 }
 
@@ -1052,8 +1370,14 @@ async function refreshData() {
 
 jbi.on('tabs:state', async (s) => {
   const prevActive = state.activeId;
+  const prevSpace = state.space;
   state.tabs = s.tabs;
   state.activeId = s.activeId;
+  state.space = s.space || state.space;
+  state.tabCountBySpace = s.tabCountBySpace || state.tabCountBySpace;
+  applySpace();
+  // 切空间等于换了一库数据，先刷新再画
+  if (prevSpace !== state.space) await refreshData();
   renderTabstrip();
   renderToolbar();
 
@@ -1103,6 +1427,7 @@ jbi.on('chrome:fullscreen', (isFull) => {
 jbi.on('chrome:command', (cmd) => {
   if (cmd === 'find') openFind();
   if (cmd === 'bookmark') toggleBookmark();
+  if (cmd === 'devtools-blocked') toast('这个标签占着调试器（设置里关了「启用 JavaScript」），要用开发者工具先把 JavaScript 打开');
 });
 
 document.addEventListener('keydown', (e) => {
@@ -1141,6 +1466,9 @@ $('#wc-close').onclick = () => window.close();
   state.sync = await jbi.invoke('sync:getState', {});
   await jbi.invoke('tabs:get', {}); // 触发主进程重发 tabs:state
   applyTheme();
+  applySpace();
+  // 锁状态要问 Windows Hello（可能等 PowerShell 一秒），别挡住首屏：拿到后再刷徽标提示
+  jbi.invoke('space:lockStatus', {}).then((lock) => { state.spaceLock = lock; applySpace(); }).catch(() => { /* 拿不到就照常输 PIN */ });
   await refreshData();
   reportLayout();
 })();

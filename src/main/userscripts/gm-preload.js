@@ -12,6 +12,35 @@
 
 const { ipcRenderer } = require('electron');
 
+/**
+ * 强制深色：document-start 阶段就把浅色页面压黑反相（样式与 id 由主进程下发，
+ * 唯一来源是 darkmode/injector.js，判定的收尾工作也在那边做）。只动主框架。
+ */
+(function installEarlyDark() {
+  let cfg = null;
+  try {
+    cfg = ipcRenderer.sendSync('jb:early-dark', { topFrame: window.top === window });
+  } catch (_) { /* 主进程未就绪 */ }
+  if (!cfg || !cfg.dark || !cfg.topFrame || !cfg.css) return;
+  const insert = () => {
+    if (document.getElementById(cfg.styleId)) return true;
+    const root = document.documentElement;
+    if (!root) return false;
+    const style = document.createElement('style');
+    style.id = cfg.styleId;
+    style.setAttribute('data-jb-early', '1');
+    style.textContent = cfg.css;
+    root.appendChild(style);
+    // 撤掉反相时这个标记会跟着 <style> 一起消失，所以在 <html> 上留一份：
+    // 「判成本来就暗 → 撤」和「根本没注入」是两回事，得有地方分辨
+    root.setAttribute('data-jb-dark-early', '1');
+    return true;
+  };
+  if (insert()) return;
+  const mo = new MutationObserver(() => { if (insert()) mo.disconnect(); });
+  mo.observe(document, { childList: true, subtree: true });
+})();
+
 let config = null;
 try {
   config = ipcRenderer.sendSync('gm:page-config', {

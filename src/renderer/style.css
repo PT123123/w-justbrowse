@@ -362,6 +362,32 @@ input, select, textarea { font-family: inherit; color: var(--text); }
   background: #31363e; color: #c8cdd6; font-size: 12px;
 }
 
+/* ===== 独立空间 ===== */
+
+:root { --private-accent: #9a5cff; }
+
+.space-pill {
+  height: 26px; padding: 0 12px; border-radius: 13px; flex-shrink: 0;
+  font-size: 12px; color: var(--text-2);
+  background: var(--surface); border: 1px solid var(--border);
+  -webkit-app-region: no-drag;
+}
+.space-pill:hover { color: var(--text); border-color: var(--primary); }
+
+body.space-private #chrome { background: color-mix(in srgb, var(--private-accent) 12%, var(--chrome-bg)); }
+body.space-private #internal-page { background: color-mix(in srgb, var(--private-accent) 5%, var(--bg)); }
+body.space-private .space-pill {
+  color: #fff; border-color: transparent;
+  background: linear-gradient(120deg, var(--primary), var(--private-accent));
+}
+
+.space-banner {
+  margin-top: 20px; padding: 12px 18px; border-radius: 12px; max-width: 620px;
+  background: color-mix(in srgb, var(--private-accent) 14%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--private-accent) 45%, var(--border));
+  color: var(--text-2); font-size: 12px; line-height: 1.75; text-align: center;
+}
+
 /* 空状态 */
 .empty { text-align: center; color: var(--text-3); padding: 60px 0; font-size: 13px; }
 

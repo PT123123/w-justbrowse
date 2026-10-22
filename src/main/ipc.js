@@ -2,18 +2,22 @@
 /**
  * IPC 总线 — renderer(chrome UI) ↔ 主进程。
  * 同步页 / 设置页 / 数据管理页的全部操作都走这里。
+ * 数据类通道默认按「当前空间」读写，空间由标签条上的切换器决定。
  */
 
 const path = require('path');
 const { ipcMain, dialog, clipboard, nativeTheme, shell } = require('electron');
 const { parseMetadata } = require('./userscripts/engine');
+const { SPACE_LABELS, SPACE_PRIVATE, normalizeSpace } = require('./store');
 const vault = require('./sync/vault');
 
 function registerIpc(ctx) {
-  const { win, store, tabManager, sync, adblock, downloads, userscripts, secureStore } = ctx;
+  const { win, store, tabManager, sync, adblock, downloads, userscripts, secureStore, dark, spaceLock } = ctx;
 
   const active = () => tabManager.active;
   const activeWeb = () => (active()?.view ? active().view.webContents : null);
+  /** 当前空间：历史/书签/密码/标签都按它分库 */
+  const space = () => tabManager.space;
 
   /** ===== 应用 / 标签 ===== */
 
@@ -74,32 +78,72 @@ function registerIpc(ctx) {
     }
   });
 
+  /** ===== 空间（主空间 / 独立空间，全局切换） ===== */
+
+  ipcMain.handle('space:get', () => ({
+    space: tabManager.space,
+    label: SPACE_LABELS[tabManager.space],
+  }));
+
+  /** 锁的状态：界面据此决定弹「设置 PIN」还是「解锁」，以及要不要给 Hello 按钮 */
+  ipcMain.handle('space:lockStatus', (_, { force } = {}) =>
+    (force ? spaceLock.checkHello(true) : spaceLock.ensureHello())
+      .then(() => spaceLock.status()));
+
+  ipcMain.handle('space:setPin', (_, { pin, currentPin } = {}) => spaceLock.setPin(pin, currentPin));
+  ipcMain.handle('space:removePin', (_, { pin } = {}) => spaceLock.removePin(pin));
+  ipcMain.handle('space:setHello', (_, { enabled }) => { spaceLock.setHelloEnabled(enabled); return spaceLock.status(); });
+
+  /**
+   * 切空间：进独立空间必须先过验证（Windows Hello 或应用内 PIN，同 Android 的次序）。
+   * 切回主空间不验证；已经在独立空间里再点一次也只是停留，不重复要口令。
+   */
+  ipcMain.handle('space:switch', async (_, { target, pin, viaHello } = {}) => {
+    const next = normalizeSpace(target);
+    if (next === SPACE_PRIVATE && tabManager.space !== SPACE_PRIVATE) {
+      const r = await spaceLock.unlock({ pin, viaHello });
+      if (!r.ok) {
+        return {
+          space: tabManager.space,
+          label: SPACE_LABELS[tabManager.space],
+          denied: true,
+          error: r.error,
+          needPin: !!r.needPin,
+          needSetup: !!r.needSetup,
+          helloFailed: !!r.helloFailed,
+        };
+      }
+    }
+    tabManager.setSpace(next);
+    return { space: tabManager.space, label: SPACE_LABELS[tabManager.space] };
+  });
+
   /** ===== 书签 ===== */
 
-  ipcMain.handle('bookmarks:list', () => store.listBookmarks());
+  ipcMain.handle('bookmarks:list', () => store.listBookmarks(space()));
   ipcMain.handle('bookmarks:add', (_, { url, title, folder }) => {
-    const bm = store.saveBookmark({ url, title: title || url, folder: folder || null });
+    const bm = store.saveBookmark({ url, title: title || url, folder: folder || null }, space());
     return bm;
   });
   ipcMain.handle('bookmarks:remove', (_, { id, url }) => {
-    if (id) store.deleteBookmark(id);
+    if (id) store.deleteBookmark(id, space());
     else if (url) {
-      const bm = store.listBookmarks().find((x) => x.url === url);
-      if (bm) store.deleteBookmark(bm.id);
+      const bm = store.listBookmarks(space()).find((x) => x.url === url);
+      if (bm) store.deleteBookmark(bm.id, space());
     }
     return null;
   });
-  ipcMain.handle('bookmarks:isBookmarked', (_, url) => store.isBookmarked(url));
+  ipcMain.handle('bookmarks:isBookmarked', (_, url) => store.isBookmarked(url, space()));
 
   /** ===== 历史 ===== */
 
-  ipcMain.handle('history:list', (_, { limit } = {}) => store.listHistory(limit || 500));
-  ipcMain.handle('history:remove', (_, id) => { store.deleteHistory(id); return null; });
-  ipcMain.handle('history:clear', (_, { before } = {}) => { store.clearHistory(before || 0); return null; });
+  ipcMain.handle('history:list', (_, { limit } = {}) => store.listHistory(limit || 500, space()));
+  ipcMain.handle('history:remove', (_, id) => { store.deleteHistory(id, space()); return null; });
+  ipcMain.handle('history:clear', (_, { before } = {}) => { store.clearHistory(before || 0, space()); return null; });
 
   /** ===== 密码 ===== */
 
-  ipcMain.handle('passwords:list', () => store.listPasswords().map((p) => ({ ...p, password: '' })));
+  ipcMain.handle('passwords:list', () => store.listPasswords(space()).map((p) => ({ ...p, password: '' })));
   ipcMain.handle('passwords:add', (_, entry) => {
     const now = Date.now();
     const rec = {
@@ -111,27 +155,24 @@ function registerIpc(ctx) {
       createdAt: entry.createdAt || now,
       updatedAt: now,
     };
-    store.upsertPassword(rec);
-    secureStore.save(store.listPasswords());
+    store.upsertPassword(rec, space());
+    secureStore.save(store.listPasswords(space()), space());
     return { ...rec, password: '' };
   });
   ipcMain.handle('passwords:remove', (_, id) => {
-    store.deletePassword(id);
-    secureStore.save(store.listPasswords());
+    store.deletePassword(id, space());
+    secureStore.save(store.listPasswords(space()), space());
     return null;
   });
   ipcMain.handle('passwords:reveal', (_, id) => {
-    const p = store.listPasswords().find((x) => x.id === id);
+    const p = store.listPasswords(space()).find((x) => x.id === id);
     return p?.password ?? null;
   });
-  ipcMain.handle('passwords:fill', (_, id) => {
-    const p = store.listPasswords().find((x) => x.id === id);
+  ipcMain.handle('passwords:fill', async (_, id) => {
+    const p = store.listPasswords(space()).find((x) => x.id === id);
     const tab = active();
-    if (p && tab) {
-      tabManager.fillPassword(tab.id, p);
-      return true;
-    }
-    return false;
+    if (!p || !tab) return false;
+    return tabManager.fillPassword(tab.id, p);
   });
 
   /** ===== 脚本 ===== */
@@ -154,11 +195,14 @@ function registerIpc(ctx) {
 
   /** ===== 设置 ===== */
 
-  ipcMain.handle('settings:get', () => ({ ...store.settings.data, shouldUseDarkColors: nativeTheme.shouldUseDarkColors }));
+  ipcMain.handle('settings:get', () => ({
+    ...store.settings.data,
+    shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
+  }));
   ipcMain.handle('settings:set', (_, { key, value }) => {
     const allowed = [
-      'themeMode', 'darkThemeVariant', 'searchEngine', 'adBlockingEnabled', 'javaScriptEnabled',
-      'loadImages', 'doNotTrack', 'textZoom', 'askDownloadLocation',
+      'themeMode', 'darkThemeVariant', 'forceDarkPages', 'searchEngine', 'adBlockingEnabled',
+      'javaScriptEnabled', 'loadImages', 'doNotTrack', 'textZoom', 'askDownloadLocation',
     ];
     if (!allowed.includes(key)) return null;
     store.settings.update((d) => { d[key] = value; });
@@ -169,12 +213,25 @@ function registerIpc(ctx) {
     if (key === 'textZoom') {
       for (const t of tabManager.tabs) t.view?.webContents && tabManager.setZoom(t.id, value / 100);
     }
+    if (key === 'javaScriptEnabled') {
+      // 关：给每个标签挂 CDP；开：detach，覆盖立即失效
+      tabManager.applyJsSettingEverywhere();
+    }
+    if (key === 'forceDarkPages' || key === 'themeMode') {
+      // 网页侧深色重算（关就撤样式，开就重新判定）
+      for (const t of tabManager.tabs) if (t.view) dark.evaluate(t.view.webContents, true);
+    }
     win.webContents.send('theme:changed', {
       mode: store.settings.data.themeMode,
       variant: store.settings.data.darkThemeVariant,
       shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
     });
     return null;
+  });
+
+  /** 网页 document-start 取强制深色配置（gm-preload 同步调用） */
+  ipcMain.on('jb:early-dark', (event, payload) => {
+    event.returnValue = dark.earlyConfig(payload || {});
   });
 
   /** ===== 同步 ===== */

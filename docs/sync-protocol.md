@@ -73,6 +73,10 @@ ciphertext = AES-256-GCM(key, iv(12B 随机), tag=128bit)   // 密文||tag 拼�
 - 接收端未配置口令 → 跳过密码并在 UI 提示；口令错误 → GCM 校验失败并提示。
 - 兼容性已验证：Node 加密 → JDK 解密、JDK 加密 → Node 解密（见 `test/protocol.test.js`，使用与 Android 相同的 JDK crypto provider）。
 
+### 快照里没有空间字段
+
+协议 v1 不区分「主空间 / 独立空间」。Android 端按当前所在空间取数，所以手机在独立空间时，独立空间的历史/书签/密码会跟着同步出去。PC 端把 `snapshot.js` 的构建与应用全部钉在 `SPACE_MAIN`：无论界面当前停在哪个空间，同步只搬主空间的数据，独立空间不出本机（详见 [spaces-and-dark-mode.md](spaces-and-dark-mode.md)）。要真正区分，得给快照加 `space` 字段并让两端同时认——那是协议 v2 的事。
+
 ## 6. PC 端实现对照
 
 | Android（core/sync） | PC（src/main/sync） |
