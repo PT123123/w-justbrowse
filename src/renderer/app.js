@@ -1021,7 +1021,7 @@ function renderSettingsPage(page) {
   mk('主题模式', 'themeMode', [['SYSTEM', '跟随系统'], ['LIGHT', '浅色'], ['DARK', '深色']]);
   mk('深色变体', 'darkThemeVariant', [['DEFAULT', '默认'], ['AMOLED', '纯黑（OLED）']]);
   mkSwitch(themeCard, '网页强制深色', 'forceDarkPages',
-    '浅色主题时不生效。切主题或改这里的开关，已打开的网页会立刻重新判定（站点自带深色配色、或页面背景本来就是黑的，会放过它）');
+    '浅色主题时不生效。切主题或改这里的开关，已打开的网页会立刻重新判定（站点自带深色配色、或页面背景本来就是黑的，会放过它）；唯一例外：关了 JavaScript 的标签只能当场撤掉反相，要加回来得重新加载那个页面');
   page.appendChild(themeCard);
 
   // 搜索与浏览
@@ -1056,8 +1056,8 @@ function renderSettingsPage(page) {
   zoomRow.appendChild(zoomLabel);
   browseCard.appendChild(zoomRow);
 
-  mkSwitch(browseCard, '启用 JavaScript', 'javaScriptEnabled', '关掉后所有标签页都不执行网页脚本；油猴脚本、广告过滤、网页强制深色照旧，但该标签打不开开发者工具，密码自动填充与「站点本来就暗」的智能判定用不了');
-  mkSwitch(browseCard, '载入图片', 'loadImages');
+  mkSwitch(browseCard, '启用 JavaScript', 'javaScriptEnabled', '关掉后所有标签页都不执行网页脚本；油猴脚本、广告过滤、已注入的深色反相照旧，但该标签打不开开发者工具，密码自动填充与「站点本来就暗」的智能判定用不了');
+  mkSwitch(browseCard, '载入图片', 'loadImages', '关掉后网页不再请求图片（实测：请求在出门前就被拦掉，站点侧收不到）；已经加载出来的那张不受影响，重新加载页面才生效');
   mkSwitch(browseCard, 'Do Not Track', 'doNotTrack', '向网站发送「请勿追踪」请求头');
   page.appendChild(browseCard);
 

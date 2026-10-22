@@ -107,6 +107,26 @@ function smartScript(confident) {
 
 const REMOVE_SCRIPT = `(function(){try{var s=document.getElementById(${JSON.stringify(STYLE_ID)});if(s)s.remove();}catch(e){}})();`;
 
+/**
+ * 走 CDP 的 DOM 域摘掉那条反相样式：纯节点操作，一行页面脚本都不执行。
+ * 触发条件是上面 executeJavaScript 被拒 —— 也就是这个标签的 JavaScript 被设置关掉了
+ * （关掉它的正是本应用自己挂的调试器，所以这里 sendCommand 一定有人接）。
+ * 只做「撤」：Chrome 130 的 CDP 里没有插节点又不跑脚本的命令（DOM.insertAdjacentHTML 直接 -32601 wasn't found），
+ * 所以关脚本的标签要把反相「加」回来，得等页面重新加载由 preload 在 document-start 插。
+ */
+async function removeOverlayByCdp(wc) {
+  try {
+    await wc.debugger.sendCommand('DOM.enable');
+    const { root } = await wc.debugger.sendCommand('DOM.getDocument', { depth: 1 });
+    const overlay = (await wc.debugger.sendCommand('DOM.querySelector', { nodeId: root.nodeId, selector: `#${STYLE_ID}` })).nodeId;
+    if (!overlay) return;
+    await wc.debugger.sendCommand('DOM.removeNode', { nodeId: overlay });
+  } catch (e) {
+    // 页面已经走了、或调试器不在我们手上：维持现状。协议报错原样吐出来，不然这种「开关没反应」无从查起
+    console.warn(`[dark] CDP 撤反相样式失败: ${e && e.message}`);
+  }
+}
+
 class DarkMode {
   constructor({ store }) {
     this.store = store;
@@ -127,17 +147,18 @@ class DarkMode {
     if (!wc || wc.isDestroyed()) return;
     if (!/^https?:/i.test(wc.getURL() || '')) return;
     if (!this.active) return this.remove(wc);
+    // 页面脚本被设置关掉时 executeJavaScript 直接 reject。这一路不做补偿：
+    // 反相样式此时已经由 preload 在 document-start 插进 <html>（早期注入不吃页面脚本），维持现状即可；
+    // 若那次导航时强制深色是关着的，样式本来就不在，而 Chrome 130 的 CDP 没有「插节点且不跑脚本」的命令
+    // （DOM.insertAdjacentHTML 实测 -32601 wasn't found），只能等下一次加载由 preload 补上。
     wc.executeJavaScript(smartScript(confident)).catch(() => {});
   }
 
   remove(wc) {
     if (!wc || wc.isDestroyed()) return;
-    wc.executeJavaScript(REMOVE_SCRIPT).catch(() => {});
-  }
-
-  removeEverywhere(tabs) {
-    for (const t of tabs) if (t.view) this.remove(t.view.webContents);
+    // 撤这一向有 CDP 兜底：DOM 域删节点不需要脚本，所以关着脚本也能立刻还它本色
+    wc.executeJavaScript(REMOVE_SCRIPT).catch(() => removeOverlayByCdp(wc));
   }
 }
 
-module.exports = { DarkMode, DARK_CSS, STYLE_ID, smartScript, REMOVE_SCRIPT };
+module.exports = { DarkMode };

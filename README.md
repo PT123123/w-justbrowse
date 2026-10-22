@@ -2,7 +2,7 @@
 
 JustBrowse 浏览器的 Windows 端 —— Electron 套壳实现，与 Android 版（`../A-JustBrowse`）**同一套局域网同步协议**，书签 / 历史 / 油猴脚本 / 密码可双向互通。
 
-> Android 版仓库：`<USER_HOME>\project\A-JustBrowse`（GitHub：PT123123/a-justbrowse）
+> Android 版仓库：[PT123123/a-justbrowse](https://github.com/PT123123/a-justbrowse)
 
 ## 功能对应关系
 
@@ -59,7 +59,7 @@ just smoke           # 真环境验收（起真 Electron + CDP 驱动，量识�
 just dist            # 打包 NSIS 安装包（dist/JustBrowse-Setup-x.y.z.exe）
 ```
 
-真环境验收（`npm run smoke`，免手动）：起一个真实 Electron，`--user-data-dir` 指到临时沙箱，本地起站发「白底/黑底/开关」双臂页，用 CDP 通过 `jbi` 桥驱动，**81 项断言**逐条量数字并截图，产物落 `.smoke/<时间戳>/`（`results.json` + PNG + 主进程日志）。跑两轮进程：第二轮换新沙箱、预先钉好 PIN 与「上次开着的标签」，专测冷启动有没有把没验证过的独立空间页面加载出来。隐藏标签没有 CDP 页面目标，这类判定改看它自己落盘的分库历史；每条取证通道都配一条 control 自证，control 红就当场中止。识别锁这一路只走应用内 PIN 与 Hello 可用性查询，不会弹系统验证窗。跑完会比对 `%APPDATA%\JustBrowse` 的快照，沙箱没隔离住直接判失败。截图用 [tools/pngstats.js](tools/pngstats.js) 解像素，「黑不黑、字看不看得见」是数出来的不是看出来的。
+真环境验收（`npm run smoke`，免手动）：起一个真实 Electron，`--user-data-dir` 指到临时沙箱，本地起站发「白底/黑底/开关」双臂页，用 CDP 通过 `jbi` 桥驱动，**104 项断言**逐条量数字并截图，产物落 `.smoke/<时间戳>/`（`results.json` + PNG + 两轮主进程日志）。跑两轮进程：第二轮换新沙箱、预先钉好 PIN 与「上次开着的标签」，专测冷启动有没有把没验证过的独立空间页面加载出来。隐藏标签没有 CDP 页面目标，这类判定改看它自己落盘的分库历史；每条取证通道都配一条 control 自证，control 红就当场中止。设置页每条开关都有开/关双臂（图片、DNT、缩放、广告过滤、搜索引擎、强制深色×关脚本），只有需要点原生对话框的「询问下载位置」没有。起进程前先验 CDP 端口是空的——端口被上一轮跑剩的 electron 占着时，拿到的每个「目标」都来自那个旧实例。识别锁这一路只走应用内 PIN 与 Hello 可用性查询，不会弹系统验证窗。跑完会比对 `%APPDATA%\JustBrowse` 的快照，沙箱没隔离住直接判失败。截图用 [tools/pngstats.js](tools/pngstats.js) 解像素，「黑不黑、字看不看得见」是数出来的不是看出来的。
 
 老的内嵌钩子（在应用进程内截图退出）仍然可用：
 
@@ -95,7 +95,8 @@ docs/                 同步协议、空间与深色模式设计记录
 ## 已知限制
 
 - `unsafeWindow`：Electron 双世界隔离下拿不到页面真实 `window`，提供的是隔离世界视图（Android 端为单世界，可直达）。
-- 「启用 JavaScript」靠给标签挂 CDP（`Emulation.setScriptExecutionDisabled`，参数名是 `value`）实现：拨下去立刻对所有标签生效、拨回来也一样，但被挂上的那个标签**开不了开发者工具**，`executeJavaScript` 跑不动 → 密码自动填充填不进（如实报失败），强制深色的「站点本来就暗」智能判定失效（暗色站点会被反成浅底）。油猴脚本、广告过滤、早期反相样式都不受影响（走隔离世界与 `insertCSS`）。数字与边界见 [docs/spaces-and-dark-mode.md](docs/spaces-and-dark-mode.md#三启用-javascript-开关)。
+- 「启用 JavaScript」靠给标签挂 CDP（`Emulation.setScriptExecutionDisabled`，参数名是 `value`）实现：拨下去立刻对所有标签生效、拨回来也一样，但被挂上的那个标签**开不了开发者工具**，`executeJavaScript` 跑不动 → 密码自动填充填不进（如实报失败），强制深色的「站点本来就暗」智能判定失效（暗色站点会被反成浅底）。油猴脚本、广告过滤、早期反相样式都不受影响（走隔离世界与 `insertCSS`）。关脚本的标签上「网页强制深色」这个开关只能**当场撤掉**反相（撤走 CDP 的 DOM 域删节点），**加回来要重新加载那个页面** —— Chrome 130 的 CDP 没有「插节点又不跑脚本」的命令（`DOM.insertAdjacentHTML` 实测 `-32601 wasn't found`）。数字与边界见 [docs/spaces-and-dark-mode.md](docs/spaces-and-dark-mode.md#三启用-javascript-开关)。
+- 设置页每个开关都有真环境断言（图片/DNT/缩放/广告过滤/搜索引擎/强制深色×关脚本），只有「询问下载位置」没有：它要点原生保存对话框，而本项目不做桌面 UI 自动化。核对表与取证通道见 [docs/spaces-and-dark-mode.md](docs/spaces-and-dark-mode.md#四设置开关逐条核对)。
 - DRM 视频（Netflix 等）需要 Widevine，未内置。
 - Android 端脚本是内存态（重启即空），PC 端是持久化的；从 PC 推送脚本到手机后，手机侧需保持进程存活才有效。
 - GM 值（GM_setValue 的数据）不在同步协议内，两端各自存储。

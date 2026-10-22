@@ -3,7 +3,9 @@
  * 真环境验收 — 启动真实 Electron（独立沙箱 userData + 本地 HTTP 站点），用 CDP 驱动，
  * 逐条量出数字：默认深色、网页强制深色的 light/dark 双臂、独立空间验证锁（PIN/Windows Hello）、
  * 主空间与独立空间的 Cookie / 历史 / 脚本 / 广告过滤隔离、越界切空间、GM_openInTab 归属、
- * 「启用 JavaScript」开关双臂。
+ * 「启用 JavaScript」「载入图片」「Do Not Track」「页面缩放」「广告过滤」「默认搜索引擎」各开关的开/关双臂、
+ * 「深色变体」的界面底色、关脚本标签里网页强制深色的加与撤（撤走 CDP 的 DOM 域，加只能等重新加载）。
+ * 起进程前先验 CDP 端口是空的：上一轮跑剩的 electron 占着端口的话，这一轮每个「目标」都来自那个旧实例。
  * 最后换一个沙箱重开一次（coldStartPhase）：预先钉好 PIN、写好上次的标签，
  * 量冷启动有没有把没验证过的独立空间标签加载出来。产物落 .smoke/<时间戳>/（results.json + PNG + 两轮主进程日志）。
  *
@@ -14,6 +16,7 @@ const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 const { derive } = require('../src/main/spacelock');
@@ -90,6 +93,24 @@ const GM_OPEN_PAGE = (from) => `<!doctype html><meta charset="utf-8"><title>gmop
 const PW_PAGE = `<!doctype html><meta charset="utf-8"><title>pwform</title>
 <body><h1>PWFORM</h1><form><input type="text" name="u"><input type="password" name="p"></form></body>`;
 
+// 图片开关的靶页：静态 <img>。服务端按 arm 计数 —— 请求在 onBeforeRequest 就被 cancel 掉的话压根到不了这里
+const IMG_PAGE = (arm) => `<!doctype html><meta charset="utf-8"><title>img-${arm}</title>
+<body><h1>IMG-${arm}</h1><img src="/px.gif?arm=${arm}" alt=""></body>`;
+
+// DNT 的靶页：服务端把收到的请求头原样印进正文，收到没有由站点说了算
+const DNT_PAGE = (arm, dnt) => `<!doctype html><meta charset="utf-8"><title>dnt-${arm}</title>
+<body><h1>DNT-${arm}</h1><div id="dntval">${dnt === undefined ? 'ABSENT' : dnt}</div></body>`;
+
+// 缩放的靶页：静态文本，取证读 devicePixelRatio / innerWidth
+const ZOOM_PAGE = (arm) => `<!doctype html><meta charset="utf-8"><title>zoom-${arm}</title>
+<body><h1>ZOOM-${arm}</h1></body>`;
+
+// 1×1 透明 GIF
+const GIF_1X1 = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+
+/** 站点侧记账：图片请求到过哪几臂、每臂收到的 DNT 头是什么（开关有没有落地，看这两个表） */
+const seen = { img: new Map(), dnt: new Map() };
+
 function startSite() {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -99,7 +120,17 @@ function startSite() {
     else if (url.pathname === '/jscheck') html(JS_PAGE(url.searchParams.get('arm') || '?'));
     else if (url.pathname === '/gmopen') html(GM_OPEN_PAGE(url.searchParams.get('from') || '?'));
     else if (url.pathname === '/pwform') html(PW_PAGE);
-    else if (url.pathname === '/ping.txt' || url.pathname === '/ad.js' || url.pathname === '/notad.js') {
+    else if (url.pathname === '/imgcheck') html(IMG_PAGE(url.searchParams.get('arm') || '?'));
+    else if (url.pathname === '/zoom') html(ZOOM_PAGE(url.searchParams.get('arm') || '?'));
+    else if (url.pathname === '/dnt') {
+      const arm = url.searchParams.get('arm') || '?';
+      seen.dnt.set(arm, req.headers.dnt);
+      html(DNT_PAGE(arm, req.headers.dnt));
+    } else if (url.pathname === '/px.gif') {
+      seen.img.set(url.searchParams.get('arm') || '?', Date.now());
+      res.writeHead(200, { 'content-type': 'image/gif', 'cache-control': 'no-store' });
+      res.end(GIF_1X1);
+    } else if (url.pathname === '/ping.txt' || url.pathname === '/ad.js' || url.pathname === '/notad.js') {
       // /ad.js 与 /notad.js 同源同端口，只差一条过滤规则 → 拦住 /ad.js 只能是过滤器干的
       res.writeHead(200, { 'content-type': 'text/plain' });
       res.end('pong');
@@ -109,6 +140,7 @@ function startSite() {
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
 }
+
 
 /** ===== 最小 CDP 客户端 ===== */
 
@@ -213,8 +245,46 @@ const darkStyleInfo = (sess) => sess.evaluate(`(() => {
   return s ? { early: s.hasAttribute('data-jb-early'), filter: getComputedStyle(document.documentElement).filter } : null;
 })()`);
 
+/**
+ * 关脚本标签的反相状态取证：只用 DOM/CSS 域（纯节点与计算值查询，一行页面脚本都不跑）。
+ * 每次重新 getDocument，免得拿到上一个客户端已经失效的 nodeId。
+ */
+async function overlayByDom(sess) {
+  await sess.send('DOM.enable').catch(() => {});
+  await sess.send('CSS.enable').catch(() => {});
+  const { root } = await sess.send('DOM.getDocument', { depth: -1 });
+  const overlay = (await sess.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#jb-dark' })).nodeId;
+  const html = (await sess.send('DOM.querySelector', { nodeId: root.nodeId, selector: 'html' })).nodeId;
+  const cs = await sess.send('CSS.getComputedStyleForNode', { nodeId: html });
+  const filter = (cs.computedStyle.find((p) => p.name === 'filter') || {}).value || '';
+  // 这一臂的身份自证：DOM.getDocument 的 root 没有 title 字段，只能读静态标题文字（同样不跑脚本）
+  const h1 = (await sess.send('DOM.querySelector', { nodeId: root.nodeId, selector: 'h1' })).nodeId;
+  const mark = h1 ? (await sess.send('DOM.getOuterHTML', { nodeId: h1 })).outerHTML : '';
+  return { overlay, filter, mark };
+}
+
+/** 端口上有没有别人在监听；有就把它的身份带回来（/json/version 的 Browser 字段够认出是哪个 electron） */
+async function whoHolds(port) {
+  const open = await new Promise((resolve) => {
+    const s = net.connect({ host: '127.0.0.1', port }, () => { s.destroy(); resolve(true); });
+    s.on('error', () => resolve(false));
+    setTimeout(() => { s.destroy(); resolve(false); }, 1000);
+  });
+  if (!open) return null;
+  try {
+    const v = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
+    return `${v.Browser || '未知进程'} @ 127.0.0.1:${port}`;
+  } catch (_) {
+    return `127.0.0.1:${port} 上有监听（/json/version 读不动）`;
+  }
+}
+
 /** 起一个真实 Electron（--user-data-dir 指到给定沙箱），返回宿主窗口的 CDP 会话 */
 async function launch(dir, logName) {
+  // 端口被占 = 上一轮跑剩的 electron 还活着。那时候下面每个「目标」都来自那个旧实例，
+  // 它读的是旧沙箱、旧端口写的 easylist，红灯会红得莫名其妙 —— 当场拒绝，不拿假数据跑完一轮
+  const squatter = await whoHolds(CDP_PORT);
+  if (squatter) throw new Error(`CDP 端口 ${CDP_PORT} 已被占用（${squatter}）—— 先按 PID 杀掉残留的 electron 再跑`);
   childExit = null;
   const logPath = path.join(OUT, logName);
   const logFile = fs.openSync(logPath, 'w');
@@ -224,6 +294,9 @@ async function launch(dir, logName) {
   });
   child.on('exit', (code) => { childExit = code; console.log(`[smoke] electron 退出 code=${code}`); });
   const hostTarget = await waitForTarget((t) => t.url.includes('index.html'), 40000);
+  // 抢占端口的第二种走法：检查端口时还空着、spawn 之后被人抢先 —— 这个实例自己会写下这句
+  const bindFail = /Cannot start http server for devtools/.test(fs.readFileSync(logPath, 'utf8'));
+  checkControl('这个 electron 自己绑上了 CDP 端口（不是接着旧实例的目标跑）', !bindFail, { logPath });
   const host = await CdpSession.open(hostTarget.webSocketDebuggerUrl);
   await host.send('Page.enable');
   // 目标一出现就 attach，此时 preload 可能还没跑完，jbi 要等
@@ -338,7 +411,8 @@ async function main() {
   const mainProbe = await readProbe(mainArm.sess);
   checkControl('探针能读到自己身份', mainProbe.arm === 'main' && /jbmark=main/.test(mainProbe.cookie), mainProbe);
   check('同源同端口的对照请求能通（证明网络没坏）', mainProbe.ok === 'loaded' && mainProbe.notad === 'loaded', { ok: mainProbe.ok, notad: mainProbe.notad });
-  check('命中规则的那一条被拦下', mainProbe.ad === 'blocked', { ad: mainProbe.ad });
+  checkControl('命中规则的那一条被拦下（这条同时证明驱动的是本轮实例：规则里写的是本轮那个随机端口）',
+    mainProbe.ad === 'blocked', { ad: mainProbe.ad, stats: await host.bridge('adblock:stats') });
   check('白底页被强制反相', !!(await darkStyleInfo(mainArm.sess)), await darkStyleInfo(mainArm.sess));
   check('反相样式来自 document-start 早期注入', (await darkStyleInfo(mainArm.sess))?.early === true, await darkStyleInfo(mainArm.sess));
   check('油猴脚本在主空间生效', await mainArm.sess.evaluate('!!document.getElementById("gm-ran")'));
@@ -573,6 +647,161 @@ async function main() {
   check('关了 JavaScript 时填充如实返回失败（不再谎报「已填充」）', filledOff === false, filledOff);
   await host.bridge('settings:set', { key: 'javaScriptEnabled', value: true });
 
+  // 17) 剩下几个「UI 上承诺了」的开关逐条实测：载入图片、Do Not Track、页面缩放、广告过滤总开关、默认搜索引擎。
+  //     取证一律走开关链路之外的通道（服务端记账 / 站点自己印回请求头 / 页面量出来的 dpr / 标签最终落成的 URL），
+  //     不让被测的那条路自己说「我生效了」。
+  const imgT0 = Date.now();
+  await openWebTab(host, { url: `http://127.0.0.1:${PORT}/imgcheck?arm=imgon`, marker: 'arm=imgon' });
+  let imgOnMs = null;
+  try {
+    await waitUntil(() => (seen.img.has('imgon') ? (imgOnMs = Date.now() - imgT0, true) : null), 15000, '开着时图片请求到达服务端');
+  } catch (_) { /* 通道不成立由下面的 control 报 */ }
+  checkControl('「载入图片」开着时 <img> 真的请求到了服务端', imgOnMs !== null, { imgOnMs, arms: [...seen.img.keys()] });
+
+  await host.bridge('settings:set', { key: 'loadImages', value: false });
+  await openWebTab(host, { url: `http://127.0.0.1:${PORT}/imgcheck?arm=imgoff`, marker: 'arm=imgoff' });
+  // 关掉后同一张图不该到达站点；观察窗取对照臂耗时的 6 倍且不少于 4s，免得拿「还没到」当「被拦了」
+  const imgOffWindow = Math.max(4000, imgOnMs * 6);
+  await sleep(imgOffWindow);
+  check('关掉「载入图片」后图片请求根本不出门（服务端没收到这一臂）', !seen.img.has('imgoff') && seen.img.has('imgon'),
+    { windowMs: imgOffWindow, arms: [...seen.img.keys()] });
+  await host.bridge('settings:set', { key: 'loadImages', value: true });
+  await openWebTab(host, { url: `http://127.0.0.1:${PORT}/imgcheck?arm=imgback`, marker: 'arm=imgback' });
+  const imgBack = await waitUntil(() => (seen.img.has('imgback') ? true : null), 15000, '拨回来图片又能加载').catch(() => false);
+  check('重新打开「载入图片」后同一套页面又能加载', imgBack === true, [...seen.img.keys()]);
+
+  // DNT：看站点收到的请求头，不看设置文件里写了什么
+  await openWebTab(host, { url: `http://127.0.0.1:${PORT}/dnt?arm=dnton`, marker: 'arm=dnton' });
+  const dntOn = await waitUntil(() => (seen.dnt.has('dnton') ? seen.dnt.get('dnton') : null), 15000, '站点收到 DNT').catch(() => null);
+  checkControl('DNT 开着时站点收到 DNT: 1', dntOn === '1', { dntOn });
+  await host.bridge('settings:set', { key: 'doNotTrack', value: false });
+  await openWebTab(host, { url: `http://127.0.0.1:${PORT}/dnt?arm=dntoff`, marker: 'arm=dntoff' });
+  await waitUntil(() => (seen.dnt.has('dntoff') ? true : null), 15000, '站点收到这一臂的文档请求').catch(() => null);
+  const dntOff = seen.dnt.has('dntoff') ? (seen.dnt.get('dntoff') ?? 'ABSENT') : 'NO-REQUEST';
+  check('关掉 DNT 后站点不再收到 DNT 头', dntOff === 'ABSENT', dntOff);
+  await host.bridge('settings:set', { key: 'doNotTrack', value: true });
+
+  // 缩放：量 devicePixelRatio（= 屏幕缩放 × 页面 zoomFactor，实测 1 → 1.5 → 1 跟着走）。
+  // 不用 innerWidth 作判据：窗口被最小化时视图量到 0×0，而 dpr 照样跟着 zoom 变（实测），
+  // 拿 iw>0 当前置会偶发假红灯（三轮里栽过一次，读到的就是 iw:0/dpr:1）。
+  const readZoom = async (sess) => {
+    try {
+      return JSON.parse(await sess.evaluate('JSON.stringify({dpr: window.devicePixelRatio, iw: window.innerWidth})'));
+    } catch (_) { return null; }
+  };
+  const near = (v, want) => !!v && v.dpr > 0 && Math.abs(v.dpr - want) < 0.03 * want;
+  const readAt = async (sess, want) => {
+    try {
+      return await waitUntil(async () => {
+        const v = await readZoom(sess);
+        return near(v, want) ? v : null;
+      }, 15000, `量到 dpr=${want}`);
+    } catch (_) { return readZoom(sess); }
+  };
+  const zoomTab = await openWebTab(host, { url: `http://127.0.0.1:${PORT}/zoom?arm=zoombase`, marker: 'arm=zoombase' });
+  let z0 = null;
+  try {
+    z0 = await waitUntil(async () => {
+      const v = await readZoom(zoomTab.sess);
+      return v && v.dpr > 0 ? v : null;
+    }, 15000, '读到 dpr 基线');
+  } catch (_) { z0 = await readZoom(zoomTab.sess); }
+  checkControl('缩放基线读得到 dpr（>0）', !!z0 && z0.dpr > 0, z0);
+  await host.bridge('settings:set', { key: 'textZoom', value: 150 });
+  const z1 = await readAt(zoomTab.sess, z0.dpr * 1.5);
+  check('改「页面缩放」立刻作用在已打开的标签上（量到 1.5 倍）', near(z1, z0.dpr * 1.5), { z0, z1, ratio: z1 && z1.dpr / z0.dpr });
+  const zoomTab2 = await openWebTab(host, { url: `http://127.0.0.1:${PORT}/zoom?arm=zoomnew`, marker: 'arm=zoomnew' });
+  const zNew = await readZoom(zoomTab2.sess);
+  check('新建标签一建出来就带上缩放设置（不是只对老标签补一刀）', near(zNew, z0.dpr * 1.5), { z0, zNew });
+  await host.bridge('settings:set', { key: 'textZoom', value: 100 });
+  const zBack = await readAt(zoomTab2.sess, z0.dpr);
+  check('缩放拨回 100% 也能落回去', near(zBack, z0.dpr), { z0, zBack });
+  zoomTab.sess.close(); zoomTab2.sess.close();
+
+  // 广告过滤总开关：上一轮已经证明「开着时 /ad.js 被拦」，这一轮补上「关了它就得放行」，否则这条开关是死的
+  await host.bridge('settings:set', { key: 'adBlockingEnabled', value: false });
+  const statsOff = await host.bridge('adblock:stats');
+  check('关掉后 adblock:stats 如实报 enabled=false', statsOff.enabled === false, { enabled: statsOff.enabled, source: statsOff.source });
+  const adbOff = await openWebTab(host, { url: `http://127.0.0.1:${PORT}/go?arm=adboff`, marker: 'arm=adboff' });
+  const adbOffProbe = await readProbe(adbOff.sess);
+  check('关掉广告过滤后 /ad.js 又能加载（同一条规则、同一个端口）', adbOffProbe.ad === 'loaded' && adbOffProbe.ok === 'loaded', { ad: adbOffProbe.ad, ok: adbOffProbe.ok });
+  adbOff.sess.close();
+  await host.bridge('settings:set', { key: 'adBlockingEnabled', value: true });
+  const adbOn = await openWebTab(host, { url: `http://127.0.0.1:${PORT}/go?arm=adbon`, marker: 'arm=adbon' });
+  const adbOnProbe = await readProbe(adbOn.sess);
+  check('重新打开广告过滤后 /ad.js 又被拦下', adbOnProbe.ad === 'blocked', { ad: adbOnProbe.ad });
+  adbOn.sess.close();
+
+  // 搜索引擎：地址栏里一句不带域名的话该落成哪个模板。只看标签最终的那个 URL，
+  // 不要求它真加载出来（navigate 先定 URL 再发请求），事后立刻把这个标签领回本地站。
+  const tabIdOf = (marker) => host.evaluate(`state.tabs.find((t) => t.url.includes(${JSON.stringify(marker)}))?.id ?? null`);
+  const tabUrlOf = (id) => host.evaluate(`state.tabs.find((t) => t.id === ${id})?.url || ''`);
+  const SEARCH_QUERY = 'justbrowse smoke query';
+  const searchTab = await tabIdOf('arm=zoombase');
+  const goQuery = async (engine, host0) => {
+    await host.bridge('settings:set', { key: 'searchEngine', value: engine });
+    await host.bridge('tabs:action', { cmd: 'navigate', id: searchTab, url: SEARCH_QUERY });
+    try {
+      return await waitUntil(async () => {
+        const u = await tabUrlOf(searchTab);
+        return new RegExp(host0).test(u) ? u : null;
+      }, 8000, `${engine} 的模板`);
+    } catch (_) { return tabUrlOf(searchTab); }
+  };
+  checkControl('缩放靶标签的 id 拿得到（搜索这一臂借它用）', !!searchTab, { searchTab });
+  const uBaidu = await goQuery('BAIDU', 'baidu\\.com');
+  checkControl('一句查询词会走搜索：BAIDU 模板 + 编码后的词', uBaidu === `https://www.baidu.com/s?wd=${encodeURIComponent(SEARCH_QUERY)}`, uBaidu);
+  const uDdg = await goQuery('DUCKDUCKGO', 'duckduckgo');
+  check('换「默认搜索引擎」立刻作用到地址栏（同一个词换了模板）', uDdg === `https://duckduckgo.com/?q=${encodeURIComponent(SEARCH_QUERY)}`, uDdg);
+  await host.bridge('tabs:action', { cmd: 'navigate', id: searchTab, url: `http://127.0.0.1:${PORT}/zoom?arm=zoodone` });
+  await host.bridge('settings:set', { key: 'searchEngine', value: 'BING' });
+
+  // 「深色变体」只作用在自己的界面上（网页不看它，与 Android 一致），所以取证读 chrome UI 的类名与计算背景色
+  const uiBg = () => host.evaluate('getComputedStyle(document.body).backgroundColor');
+  const bgBase = await uiBg();
+  await host.bridge('settings:set', { key: 'darkThemeVariant', value: 'AMOLED' });
+  const amoledOn = await waitUntil(async () => {
+    const v = { cls: await host.evaluate('document.body.classList.contains("amoled")'), bg: await uiBg() };
+    return v.cls && v.bg === 'rgb(0, 0, 0)' ? v : null;
+  }, 10000, 'AMOLED 点亮且界面底色纯黑').catch(async () => ({ cls: await host.evaluate('document.body.classList.contains("amoled")'), bg: await uiBg() }));
+  check('切「深色变体 = 纯黑」把界面底色真的改成纯黑（chrome UI 的计算值）', amoledOn.cls === true && amoledOn.bg === 'rgb(0, 0, 0)', { bgBase, amoledOn });
+  await host.bridge('settings:set', { key: 'darkThemeVariant', value: 'DEFAULT' });
+  const amoledOff = await waitUntil(async () => {
+    const v = { cls: await host.evaluate('document.body.classList.contains("amoled")'), bg: await uiBg() };
+    return !v.cls && v.bg === bgBase ? v : null;
+  }, 10000, '变体拨回默认').catch(async () => ({ cls: await host.evaluate('document.body.classList.contains("amoled")'), bg: await uiBg() }));
+  check('拨回「默认」变体后界面底色回到原值（不是只加不减）', amoledOff.cls === false && amoledOff.bg === bgBase, { bgBase, amoledOff });
+
+  // 18) 两个开关叠在一起：设置里说「关掉 JavaScript 后网页强制深色照旧」，
+  //     那这一臂里把「网页强制深色」拨掉也必须真的拨掉 —— 撤样式走的是 executeJavaScript，
+  //     而这条路正被脚本开关堵着，只能改用 CDP 的 DOM 域摘节点。
+  await host.bridge('settings:set', { key: 'javaScriptEnabled', value: false });
+  const darkJsOff = await openWebTab(host, { url: `http://127.0.0.1:${PORT}/go?arm=jsdark`, marker: 'arm=jsdark' });
+  const dPre = await overlayByDom(darkJsOff.sess);
+  checkControl('关脚本 + 强制深色开着：这一臂身份认得出、早期反相在 DOM 里、滤镜作用到根元素',
+    /LIGHT-jsdark/.test(dPre.mark) && dPre.overlay > 0 && /invert\(1\)/.test(dPre.filter), dPre);
+  await host.bridge('settings:set', { key: 'forceDarkPages', value: false });
+  const dOff = await waitUntil(async () => {
+    const v = await overlayByDom(darkJsOff.sess);
+    return v.overlay === 0 && !/invert\(1\)/.test(v.filter) ? v : null;
+  }, 15000, '反相被撤掉').catch(() => overlayByDom(darkJsOff.sess));
+  check('关脚本的标签里把「网页强制深色」拨掉，反相真的撤了（DOM 与计算值两路都空）', dOff.overlay === 0 && !/invert\(1\)/.test(dOff.filter), dOff);
+  // 加回来在这一臂只能等重新加载：Chrome 130 的 CDP 没有「插节点又不跑脚本」的命令
+  // （DOM.insertAdjacentHTML 实测 -32601 wasn't found），所以先证明「不重载确实不加」，再证明「重载会加」
+  await host.bridge('settings:set', { key: 'forceDarkPages', value: true });
+  await sleep(1500);
+  const dSame = await overlayByDom(darkJsOff.sess);
+  check('关脚本的标签里重新打开强制深色：当次导航确实加不回来（这条把上面的实测限制钉住）',
+    /LIGHT-jsdark/.test(dSame.mark) && dSame.overlay === 0 && !/invert\(1\)/.test(dSame.filter), dSame);
+  await darkJsOff.sess.send('Page.reload').catch(() => {});
+  const dOn = await waitUntil(async () => {
+    const v = await overlayByDom(darkJsOff.sess);
+    return v.overlay > 0 && /invert\(1\)/.test(v.filter) ? v : null;
+  }, 20000, '重新加载后反相回来了').catch(() => overlayByDom(darkJsOff.sess));
+  check('同一个标签重新加载后，反相由 preload 补回来（DOM 与计算值两路都在）', dOn.overlay > 0 && /invert\(1\)/.test(dOn.filter), dOn);
+  darkJsOff.sess.close();
+  await host.bridge('settings:set', { key: 'javaScriptEnabled', value: true });
+
   await host.screenshot(path.join(OUT, 'chrome-settings.png'));
   const phase1Errors = rendererErrors(logPath);
   check('chrome UI 无渲染层报错', phase1Errors.length === 0, phase1Errors.slice(0, 3));
@@ -711,5 +940,12 @@ main().catch((e) => {
   console.error('[smoke] 崩了:', e.stack || e.message);
   finish(1);
 });
+
+// 卡死（等一个永远不来的条件）时别让 electron 挂在后台占着 CDP 端口 —— 下一轮就会连到那个旧实例上，
+// 断言红得没道理。到点强制走一遍收尾：杀进程、关站点、按失败退出。
+setTimeout(() => {
+  console.error('\n[fatal] 冒烟超过 18 分钟没结束，按失败强制收尾');
+  finish(1);
+}, 18 * 60 * 1000).unref();
 
 process.on('SIGINT', () => finish(1));
