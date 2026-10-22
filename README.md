@@ -59,6 +59,8 @@ just smoke           # 真环境验收（起真 Electron + CDP 驱动，量识�
 just dist            # 打包 NSIS 安装包（dist/JustBrowse-Setup-x.y.z.exe）
 ```
 
+免安装部署（这台机器实际走的一条）：`npm run dist` 之后把 `dist\win-unpacked\` 整目录拷进 `C:\workshop\w-justbrowse-<版本号>\`，双击其中的 `JustBrowse.exe` 即便携版 —— 数据目录仍是 `%APPDATA%\JustBrowse`，不用装 NSIS 包，也不用签名。
+
 真环境验收（`npm run smoke`，免手动）：起一个真实 Electron，`--user-data-dir` 指到临时沙箱，本地起站发「白底/黑底/开关」双臂页，用 CDP 通过 `jbi` 桥驱动，**104 项断言**逐条量数字并截图，产物落 `.smoke/<时间戳>/`（`results.json` + PNG + 两轮主进程日志）。跑两轮进程：第二轮换新沙箱、预先钉好 PIN 与「上次开着的标签」，专测冷启动有没有把没验证过的独立空间页面加载出来。隐藏标签没有 CDP 页面目标，这类判定改看它自己落盘的分库历史；每条取证通道都配一条 control 自证，control 红就当场中止。设置页每条开关都有开/关双臂（图片、DNT、缩放、广告过滤、搜索引擎、强制深色×关脚本），只有需要点原生对话框的「询问下载位置」没有。起进程前先验 CDP 端口是空的——端口被上一轮跑剩的 electron 占着时，拿到的每个「目标」都来自那个旧实例。识别锁这一路只走应用内 PIN 与 Hello 可用性查询，不会弹系统验证窗。跑完会比对 `%APPDATA%\JustBrowse` 的快照，沙箱没隔离住直接判失败。截图用 [tools/pngstats.js](tools/pngstats.js) 解像素，「黑不黑、字看不看得见」是数出来的不是看出来的。
 
 老的内嵌钩子（在应用进程内截图退出）仍然可用：
