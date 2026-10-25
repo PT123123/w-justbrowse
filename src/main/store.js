@@ -16,15 +16,34 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { isEnvelope } = require('./keyring');
 
 class JsonStore {
-  constructor(file, defaults = {}) {
+  constructor(file, defaults = {}, cipher = null) {
     this.file = file;
+    this.cipher = cipher;
+    /** 文件是密文但主密钥拿不到（换过 Windows 账户）：读当空、写一律拒绝，绝不把数据覆盖成空的 */
+    this.sealed = false;
     this._data = defaults;
     this._timer = null;
     try {
       if (fs.existsSync(file)) {
-        this._data = { ...defaults, ...JSON.parse(fs.readFileSync(file, 'utf8')) };
+        const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (isEnvelope(raw)) {
+          if (!cipher) {
+            this.sealed = true;
+            console.error(`[store] ${path.basename(file)} 是加密的，但主密钥不可用（Windows 账户变了？）—— 只读不写`);
+          } else {
+            try {
+              this._data = { ...defaults, ...JSON.parse(cipher.open(raw)) };
+            } catch (e) {
+              this.sealed = true;
+              console.error(`[store] ${path.basename(file)} 解密失败:`, e.message);
+            }
+          }
+        } else {
+          this._data = { ...defaults, ...raw };
+        }
       }
     } catch (e) {
       console.error(`[store] 读取失败 ${path.basename(file)}:`, e.message);
@@ -58,9 +77,14 @@ class JsonStore {
       clearTimeout(this._timer);
       this._timer = null;
     }
+    if (this.sealed) {
+      console.error(`[store] 拒写 ${path.basename(this.file)}：里面的数据解不开，不能拿空库覆盖它`);
+      return;
+    }
     try {
+      const json = JSON.stringify(this._data, null, 1);
       const tmp = this.file + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(this._data, null, 1), 'utf8');
+      fs.writeFileSync(tmp, this.cipher ? this.cipher.encrypt(json) : json, 'utf8');
       fs.renameSync(tmp, this.file);
     } catch (e) {
       console.error(`[store] 写入失败 ${path.basename(this.file)}:`, e.message);
@@ -84,8 +108,10 @@ function spaceFile(space, base) {
 }
 
 class DataStore {
-  constructor(dir) {
+  constructor(dir, opts = {}) {
     this.dir = dir;
+    /** (space, name) → cipher|null；独立空间给密文信封，主空间给 null 走明文 */
+    this.cipherOf = typeof opts.cipher === 'function' ? opts.cipher : () => null;
     fs.mkdirSync(dir, { recursive: true });
 
     this.meta = new JsonStore(path.join(dir, 'meta.json'), {
@@ -121,7 +147,8 @@ class DataStore {
   historyStore(space = SPACE_MAIN) {
     const id = normalizeSpace(space);
     if (!this._historyStores.has(id)) {
-      this._historyStores.set(id, new JsonStore(path.join(this.dir, spaceFile(id, 'history')), { items: [] }));
+      const file = path.join(this.dir, spaceFile(id, 'history'));
+      this._historyStores.set(id, new JsonStore(file, { items: [] }, this.cipherOf(id, 'history')));
     }
     return this._historyStores.get(id);
   }
@@ -129,7 +156,8 @@ class DataStore {
   bookmarkStore(space = SPACE_MAIN) {
     const id = normalizeSpace(space);
     if (!this._bookmarkStores.has(id)) {
-      this._bookmarkStores.set(id, new JsonStore(path.join(this.dir, spaceFile(id, 'bookmarks')), { items: [] }));
+      const file = path.join(this.dir, spaceFile(id, 'bookmarks'));
+      this._bookmarkStores.set(id, new JsonStore(file, { items: [] }, this.cipherOf(id, 'bookmarks')));
     }
     return this._bookmarkStores.get(id);
   }
@@ -183,6 +211,53 @@ class DataStore {
 
   isBookmarked(url, space = SPACE_MAIN) {
     return this.listBookmarks(space).some((x) => x.url === url);
+  }
+
+  /** 外部导入：同 URL 已存在就跳过（不改标题、不动文件夹），保留来源的文件夹路径 */
+  importBookmarks(entries, space = SPACE_MAIN) {
+    let added = 0;
+    let skipped = 0;
+    const now = Date.now();
+    for (const e of entries) {
+      if (!/^https?:/i.test(e.url || '')) { skipped += 1; continue; }
+      if (this.isBookmarked(e.url, space)) { skipped += 1; continue; }
+      this.upsertBookmark({
+        id: e.id || crypto.randomUUID(),
+        title: e.title || e.url,
+        url: e.url,
+        folder: e.folder ?? null,
+        faviconUrl: e.faviconUrl ?? null,
+        createdAt: Number(e.createdAt) > 0 ? Number(e.createdAt) : now,
+        updatedAt: now,
+      }, space);
+      added += 1;
+    }
+    return { added, skipped };
+  }
+
+  /** 密码导入：按 (origin, username) 去重 */
+  importPasswords(entries, space = SPACE_MAIN) {
+    const list = this.listPasswords(space);
+    const now = Date.now();
+    let added = 0;
+    let skipped = 0;
+    for (const e of entries) {
+      const origin = String(e.origin || '').replace(/^https?:\/\//, '').split('/')[0];
+      if (!origin || !e.password) { skipped += 1; continue; }
+      const dup = list.find((p) => p.origin === origin && (p.username || '') === (e.username || ''));
+      if (dup) { skipped += 1; continue; }
+      this.upsertPassword({
+        id: e.id || crypto.randomUUID(),
+        origin,
+        title: e.title || origin,
+        username: e.username || '',
+        password: e.password,
+        createdAt: Number(e.createdAt) > 0 ? Number(e.createdAt) : now,
+        updatedAt: now,
+      }, space);
+      added += 1;
+    }
+    return { added, skipped };
   }
 
   /** ===== 历史（与 Android 相同：按 URL 去重，visitCount+1） ===== */
@@ -240,6 +315,45 @@ class DataStore {
     if (idx >= 0) items[idx] = entity;
     else items.push(entity);
     store.saveSoon();
+  }
+
+  /**
+   * 外部导入：按 URL 合并，保留较晚的 visitedAt，次数取两边较大值。
+   * 时间用来源自己的（导入不重新盖章），拿不到时间才落当下。
+   * 次数不累加：同一份来源再导一次应当是幂等的，累加会把访问数翻倍。
+   */
+  importHistory(entries, space = SPACE_MAIN) {
+    const store = this.historyStore(space);
+    const items = store.data.items;
+    let added = 0;
+    let merged = 0;
+    for (const e of entries) {
+      if (!/^https?:/i.test(e.url || '')) continue;
+      const visitedAt = Number(e.visitedAt) > 0 ? Number(e.visitedAt) : Date.now();
+      const count = Number(e.visitCount) > 0 ? Number(e.visitCount) : 1;
+      const existing = items.find((x) => x.url === e.url);
+      if (existing) {
+        existing.visitCount = Math.max(existing.visitCount, count);
+        if (visitedAt > existing.visitedAt) {
+          existing.visitedAt = visitedAt;
+          existing.title = e.title || existing.title;
+        }
+        merged += 1;
+      } else {
+        items.push({
+          id: e.id || crypto.randomUUID(),
+          url: e.url,
+          title: e.title || e.url,
+          faviconUrl: e.faviconUrl ?? null,
+          visitedAt,
+          visitCount: count,
+        });
+        added += 1;
+      }
+    }
+    store.saveSoon();
+    this.pruneHistory(space);
+    return { added, merged };
   }
 
   deleteHistory(id, space = SPACE_MAIN) {

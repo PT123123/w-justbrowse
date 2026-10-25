@@ -8,6 +8,7 @@
 const path = require('path');
 const { ipcMain, dialog, clipboard, nativeTheme, shell } = require('electron');
 const { parseMetadata } = require('./userscripts/engine');
+const browserdata = require('./importers/browserdata');
 const { SPACE_LABELS, SPACE_PRIVATE, normalizeSpace } = require('./store');
 const vault = require('./sync/vault');
 
@@ -111,11 +112,12 @@ function registerIpc(ctx) {
           needPin: !!r.needPin,
           needSetup: !!r.needSetup,
           helloFailed: !!r.helloFailed,
+          mode: spaceLock.status().mode,
         };
       }
     }
     tabManager.setSpace(next);
-    return { space: tabManager.space, label: SPACE_LABELS[tabManager.space] };
+    return { space: tabManager.space, label: SPACE_LABELS[tabManager.space], mode: spaceLock.status().mode };
   });
 
   /** ===== 书签 ===== */
@@ -173,6 +175,74 @@ function registerIpc(ctx) {
     const tab = active();
     if (!p || !tab) return false;
     return tabManager.fillPassword(tab.id, p);
+  });
+
+  /** ===== 从其他浏览器导入（读来源，只写当前空间） ===== */
+
+  /** 扫本机 Chromium 系浏览器的档案。目标空间随当前空间走：在独立空间里导入，数据就落在独立空间 */
+  ipcMain.handle('import:scan', () => {
+    let profiles = [];
+    try {
+      profiles = browserdata.scanProfiles().map((p) => ({
+        id: p.id,
+        browser: p.browser,
+        profile: p.profile,
+        bookmarks: { count: p.bookmarks.count, folders: p.bookmarks.folders, ok: p.bookmarks.ok },
+        history: { count: p.history.count, ok: p.history.ok },
+        passwords: { count: p.passwords.count, appBound: p.passwords.appBound },
+      }));
+    } catch (e) {
+      console.warn('[import] 扫描失败:', e.message);
+    }
+    return { profiles, space: space(), spaceLabel: SPACE_LABELS[space()] };
+  });
+
+  /**
+   * 导一个档案的书签 + 历史。密码不在这条路上：
+   * Chromium 系在 Windows 上的口令值是应用绑定加密（v20），密钥只有浏览器进程自己能解，
+   * 第三方硬解属于绕锁，不在导入功能范围内 —— 要密码请从那边「导出密码」拿 CSV，走 import:passwordsFile。
+   */
+  ipcMain.handle('import:run', (_, { id, kinds = {} } = {}) => {
+    const found = browserdata.scanProfiles().find((p) => p.id === id);
+    if (!found) return { error: '没找到这个浏览器档案（可能已被卸载或改名）' };
+    const data = browserdata.readProfile(found);
+    const target = space();
+    const out = { space: target, spaceLabel: SPACE_LABELS[target], id, browser: found.browser, profile: found.profile };
+    if (kinds.bookmarks) out.bookmarks = store.importBookmarks(data.bookmarks.items, target);
+    if (kinds.history) out.history = store.importHistory(data.history, target);
+    out.passwords = {
+      total: data.passwords.total,
+      appBound: data.passwords.appBound,
+      hint: '这些口令在浏览器那边是应用绑定加密的，只有它自己能解；要搬过来请在原浏览器「密码 → 导出密码」拿 CSV，再回到这里导入。',
+    };
+    return out;
+  });
+
+  /** 书签文件：任何浏览器导出的 Netscape HTML，或 Chromium 的 Bookmarks JSON */
+  ipcMain.handle('import:bookmarksFile', async () => {
+    const r = await dialog.showOpenDialog(win, {
+      title: '导入书签文件',
+      filters: [{ name: '书签（HTML / Bookmarks JSON）', extensions: ['html', 'htm', 'json'] }],
+      properties: ['openFile'],
+    });
+    if (r.canceled || !r.filePaths.length) return null;
+    const parsed = browserdata.readBookmarkFile(r.filePaths[0]);
+    return { file: path.basename(r.filePaths[0]), result: store.importBookmarks(parsed.items, space()), folders: parsed.folders };
+  });
+
+  /** 密码 CSV（原浏览器「导出密码」那个文件），导入后立即重新加密落盘 */
+  ipcMain.handle('import:passwordsFile', async () => {
+    const r = await dialog.showOpenDialog(win, {
+      title: '导入密码 CSV',
+      filters: [{ name: '密码导出（CSV）', extensions: ['csv', 'txt'] }],
+      properties: ['openFile'],
+    });
+    if (r.canceled || !r.filePaths.length) return null;
+    const parsed = browserdata.parsePasswordsCsv(require('fs').readFileSync(r.filePaths[0], 'utf8'));
+    if (parsed.error) return { error: parsed.error };
+    const result = store.importPasswords(parsed.items, space());
+    secureStore.save(store.listPasswords(space()), space());
+    return { file: path.basename(r.filePaths[0]), result, skipped: parsed.skipped };
   });
 
   /** ===== 脚本 ===== */

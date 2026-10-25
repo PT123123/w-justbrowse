@@ -1,7 +1,7 @@
 {
   "name": "justbrowse-pc",
   "productName": "JustBrowse",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "JustBrowse 浏览器 Windows 版 — 与 Android 版同一套局域网同步协议，书签/历史/脚本/密码互通",
   "main": "src/main/main.js",
   "author": "PT123123",
@@ -10,6 +10,8 @@
     "start": "electron .",
     "smoke": "node tools/smoke.js",
     "test": "node test/protocol.test.js",
+    "probe:import": "node tools/import-probe.js",
+    "probe:keyring": "node tools/keyring-probe.js",
     "dist": "electron-builder --win"
   },
   "dependencies": {

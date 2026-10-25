@@ -16,6 +16,14 @@ test:
 smoke:
     npm run smoke
 
+# 真环境取证：从其他浏览器导入（真点按钮 + 沙箱落盘读回）
+probe-import:
+    npm run probe:import
+
+# 真环境取证：DPAPI 主密钥跨进程取钥匙 / 迁移 / 密文落盘
+probe-keyring:
+    npm run probe:keyring
+
 # 打 Windows 安装包（产物落 dist/）
 dist:
     npm run dist

@@ -1,7 +1,8 @@
 'use strict';
 /**
  * 真环境验收 — 启动真实 Electron（独立沙箱 userData + 本地 HTTP 站点），用 CDP 驱动，
- * 逐条量出数字：默认深色、网页强制深色的 light/dark 双臂、独立空间验证锁（PIN/Windows Hello）、
+ * 逐条量出数字：默认深色、网页强制深色的 light/dark 双臂、独立空间验证锁的两档（跟随 Windows 登录 / PIN，
+ * 含 Windows Hello 可用性、DPAPI 主密钥真取到、独立空间落盘是密文）、
  * 主空间与独立空间的 Cookie / 历史 / 脚本 / 广告过滤隔离、越界切空间、GM_openInTab 归属、
  * 「启用 JavaScript」「载入图片」「Do Not Track」「页面缩放」「广告过滤」「默认搜索引擎」各开关的开/关双臂、
  * 「深色变体」的界面底色、关脚本标签里网页强制深色的加与撤（撤走 CDP 的 DOM 域，加只能等重新加载）。
@@ -20,6 +21,8 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const { derive } = require('../src/main/spacelock');
+const { DataStore } = require('../src/main/store');
+const { createKeyRing } = require('../src/main/keyring');
 const { pngStats } = require('./pngstats');
 
 const PROJECT = path.join(__dirname, '..');
@@ -432,32 +435,79 @@ async function main() {
   const darkPx = pngStats(path.join(OUT, 'main-dark-native.png'));
   check('暗色页 control：原生黑底 + 字看得见', darkPx.darkShare > 0.9 && darkPx.contrastEdges > 500, darkPx);
 
-  // 7) 独立空间的门：不验证进不去；冒烟走 PIN 这条路（不弹系统窗口），Hello 只查可用性
+  // 7) 独立空间的门：默认「跟随 Windows 登录」（DPAPI 主密钥），设了 PIN 才问口令。
+  //    冒烟不弹系统框：Hello 只查可用性，PIN 走设置页那条 UI。
   const PRIV_PIN = '24680';
+  const SECRET_URL = 'https://jb-plaintext-canary.example/private-only';
   const lock0 = await host.bridge('space:lockStatus', { force: true });
   checkControl('Hello 桥拿到的是 WinRT 真状态（不是桥自己挂了）', HELLO_STATES.includes(lock0.hello.state), lock0.hello);
-  check('首启动沙箱里没设过 PIN', lock0.privateConfigured === false, lock0.privateConfigured);
+  // 真环境这一条才算数：主密钥真是从 DPAPI 取的，不是「拿不到钥匙退回明文」那条兜底路
+  check('主密钥真的走 DPAPI 取到（keySource 带 dpapi、没有兜底错误）',
+    /^dpapi/.test(String(lock0.keySource)) && !lock0.keyError, { keySource: lock0.keySource, keyError: lock0.keyError });
+  check('首启动沙箱里没设过 PIN，档位是「跟随 Windows 登录」',
+    lock0.privateConfigured === false && lock0.mode === 'FOLLOW_LOGIN' && lock0.followLoginUsable === true, lock0);
   const blind = await host.bridge('space:switch', { target: 'PRIVATE' });
-  check('不验证直接切独立空间被拒，仍在主空间', blind.denied === true && blind.space === 'MAIN', blind);
+  check('没设 PIN 时不交凭证就进得去（闸门是那把登录钥匙，不是口令）',
+    blind.space === 'PRIVATE' && blind.denied !== true && blind.mode === 'FOLLOW_LOGIN', blind);
+  await host.bridge('bookmarks:add', { url: SECRET_URL, title: 'canary' });
+  await sleep(900); // JsonStore 250ms 防抖，不等就是拿「还没写」当「没写」
+  const privBmRaw = fs.readFileSync(path.join(sandbox, 'bookmarks-private.json'), 'utf8');
+  check('独立空间书签落盘是密文：磁盘上搜不到那条 URL',
+    /"jbx"/.test(privBmRaw) && !privBmRaw.includes('jb-plaintext-canary'), privBmRaw.slice(0, 60));
+  await host.bridge('space:switch', { target: 'MAIN' });
+  await host.bridge('bookmarks:add', { url: `http://127.0.0.1:${PORT}/go?arm=mainbm`, title: '主空间 canary' });
+  await sleep(900);
+  // [control] 主空间那一份必须还是明文 —— 同步快照要直接读它，加密范围没越界
+  check('主空间书签仍是明文（同步协议直接读）—— control',
+    fs.readFileSync(path.join(sandbox, 'bookmarks.json'), 'utf8').includes('arm=mainbm'));
 
+  // 把档位升到 PIN：走设置页那颗按钮的真实 UI 路径
+  await host.evaluate(`openInternal('settings'); 'opened'`);
+  await waitUntil(() => host.evaluate('!!document.querySelector("#space-lock-card [data-hello-state]")'), 15000, '独立空间设置卡片');
+  const cardFollow = await host.evaluate(`(() => { const s=document.querySelector('#space-lock-card [data-hello-state]');
+    return { mode: s.dataset.mode, text: s.textContent }; })()`);
+  check('卡片说清现在是跟随登录、并把代价写在脸上', cardFollow.mode === 'FOLLOW_LOGIN'
+    && /不再问第二个口令/.test(cardFollow.text) && /已经登录/.test(cardFollow.text), cardFollow.text.slice(0, 120));
+  await host.evaluate(`(() => { const b=[...document.querySelectorAll('#space-lock-card button')].find((x)=>/设置 PIN/.test(x.textContent));
+    b.click(); return b.textContent; })()`);
+  await waitUntil(() => host.evaluate('!!document.querySelector("#pinmodal-ok")'), 15000, 'PIN 弹窗');
+  await host.evaluate(`(() => { document.querySelector('#pinmodal-0').value='12'; document.querySelector('#pinmodal-1').value='12';
+    document.querySelector('#pinmodal-ok').click(); return 'sent'; })()`);
+  const shortErr = await waitUntil(() => host.evaluate(`(() => { const t=document.querySelector('#pinmodal-error').textContent;
+    return /至少 4 位/.test(t) ? t : null; })()`), 15000, '短 PIN 终态提示');
+  check('PIN 不足 4 位时挡在弹窗里、没写盘',
+    /至少 4 位/.test(shortErr) && (await host.bridge('space:lockStatus', {})).privateConfigured === false, shortErr);
+  await host.evaluate(`(() => { const p=${JSON.stringify(PRIV_PIN)};
+    document.querySelector('#pinmodal-0').value=p; document.querySelector('#pinmodal-1').value=p;
+    document.querySelector('#pinmodal-ok').click(); return 'sent'; })()`);
+  await waitUntil(() => host.evaluate(`document.querySelector('#space-lock-card [data-hello-state]').dataset.mode==='PIN'`), 25000, '档位翻到 PIN');
+  const lockSet = await host.bridge('space:lockStatus', {});
+  check('设好 PIN 后档位变成 PIN', lockSet.mode === 'PIN' && lockSet.privateConfigured === true, lockSet.mode);
   await host.bridge('space:setHello', { enabled: false });
+
+  const lockRaw = fs.readFileSync(path.join(sandbox, 'space-lock.json'), 'utf8');
+  check('锁状态落盘（存的是盐 + 哈希，带 mode）', /"pinSalt"/.test(lockRaw) && /"pinHash"/.test(lockRaw) && /"mode": "PIN"/.test(lockRaw), lockRaw.length);
+  check('落盘文件里没有 PIN 明文', !lockRaw.includes(PRIV_PIN));
+
+  const blind2 = await host.bridge('space:switch', { target: 'PRIVATE' });
+  check('升到 PIN 档后不验证直接被拒，仍在主空间', blind2.denied === true && blind2.space === 'MAIN', blind2);
   await host.evaluate(`document.querySelector('#btn-space').click(); 'clicked'`);
   await waitUntil(() => host.evaluate('!!document.querySelector(".space-lock-dialog")'), 15000, '验证对话框');
   const dlgMode = await host.evaluate(`document.querySelector('.space-lock-dialog').dataset.mode`);
-  check('点主空间徽标弹出验证对话框（没设过 PIN → 设置模式）', dlgMode === 'setup', dlgMode);
-  await host.evaluate(`(() => { const a=document.querySelector('#lock-pin'), b=document.querySelector('#lock-pin2');
-    a.value='12'; b.value='12'; document.querySelector('#lock-submit').click(); return 'sent'; })()`);
-  const shortErr = await waitUntil(() => host.evaluate(`document.querySelector('#lock-error').textContent`), 15000, '短 PIN 提示');
-  check('PIN 不足 4 位时挡在对话框里、没放行', /至少 4 位/.test(shortErr) && (await host.evaluate('document.body.classList.contains("space-private")')) === false, shortErr);
-  await host.evaluate(`(() => { const a=document.querySelector('#lock-pin'), b=document.querySelector('#lock-pin2');
-    a.value=${JSON.stringify(PRIV_PIN)}; b.value=${JSON.stringify(PRIV_PIN)}; document.querySelector('#lock-submit').click(); return 'sent'; })()`);
+  check('PIN 档下点主空间徽标弹出验证对话框（已有 PIN → 解锁模式）', dlgMode === 'unlock', dlgMode);
+  // 解锁模式的框只有一个输入（确认栏只在设置模式出现），填充要兼容这两种
+  const fillLock = (v) => host.evaluate(`(() => { const set = (id) => { const e = document.querySelector(id); if (e) e.value = ${JSON.stringify(v)}; };
+    set('#lock-pin'); set('#lock-pin2'); document.querySelector('#lock-submit').click(); return 'sent'; })()`);
+  await fillLock('12');
+  // 「验证中…」是中间态：21 万轮 PBKDF2 没跑完就点第二下，按钮还 disabled 着，那一次点击会被吞掉
+  const wrongErr = await waitUntil(() => host.evaluate(`(() => { const t=document.querySelector('#lock-error').textContent;
+    return /PIN 错误，请重试/.test(t) ? t : null; })()`), 15000, '框里的错 PIN 终态');
+  check('解锁框里输错（含位数不足的 2 位 PIN）只报错、不放行，话术与 Android 一致',
+    wrongErr === 'PIN 错误，请重试' && (await host.evaluate('document.body.classList.contains("space-private")')) === false, wrongErr);
+  await fillLock(PRIV_PIN);
   await waitUntil(() => host.evaluate('document.body.classList.contains("space-private")'), 25000, '进入独立空间');
-  check('对话框里设好 PIN 就进了独立空间', await host.evaluate('document.body.classList.contains("space-private")'));
+  check('对话框里输对 PIN 就进了独立空间', await host.evaluate('document.body.classList.contains("space-private")'));
   check('进入后对话框自动关闭', await host.evaluate('!document.querySelector(".space-lock-dialog")'));
-
-  const lockRaw = fs.readFileSync(path.join(sandbox, 'space-lock.json'), 'utf8');
-  check('锁状态落盘（存的是盐 + 哈希）', /"pinSalt"/.test(lockRaw) && /"pinHash"/.test(lockRaw), lockRaw.length);
-  check('落盘文件里没有 PIN 明文', !lockRaw.includes(PRIV_PIN));
 
   await host.bridge('space:switch', { target: 'MAIN' });
   check('切回主空间不验证', (await host.bridge('space:get')).space === 'MAIN');
@@ -518,10 +568,12 @@ async function main() {
   const cardInfo = await host.evaluate(`(() => {
     const card = document.querySelector('#space-lock-card');
     const line = card.querySelector('[data-hello-state]');
-    return { helloState: line.dataset.helloState, pin: line.dataset.pinConfigured, text: line.textContent };
+    return { helloState: line.dataset.helloState, mode: line.dataset.mode, pin: line.dataset.pinConfigured, text: line.textContent };
   })()`);
-  check('设置页卡片写明 PIN 已设置', cardInfo.pin === 'true' && /PIN 已设置/.test(cardInfo.text), cardInfo);
-  check('Hello 关着时卡片直说「已关闭」，不含糊', cardInfo.helloState === 'off' && /已关闭/.test(cardInfo.text), cardInfo);
+  check('设置页卡片写明现在是 PIN 档、并交代忘了 PIN 怎么办', cardInfo.pin === 'true'
+    && cardInfo.mode === 'PIN' && /每次进独立空间都要输 PIN/.test(cardInfo.text) && /space-lock\.json/.test(cardInfo.text), cardInfo.text.slice(0, 160));
+  check('卡片把加密落盘与主密钥来源讲清楚', /来源：dpapi/.test(cardInfo.text), (cardInfo.text.match(/来源：[a-z0-9-]+/) || [''])[0]);
+  check('Hello 关着时卡片直说「已关闭」，不含糊', cardInfo.helloState === 'off' && /已关闭/.test(cardInfo.text), cardInfo.helloState);
 
   await host.bridge('space:setHello', { enabled: true });
   const lockOn = await host.bridge('space:lockStatus', { force: true });
@@ -535,6 +587,27 @@ async function main() {
   check('Hello 可用 → 对话框里有系统验证按钮', helloBtn === true, { helloBtn, state: lock0.hello.state });
   check('点徽标不会自动发起系统验证（仍停在主空间等用户选）', autoSpace === false);
   await host.evaluate(`document.querySelectorAll('.modal-mask').forEach((m) => m.remove()); 'closed'`);
+
+  // 11b) 降回「跟随 Windows 登录」：这一步要当面证明知道原 PIN，否则坐到你电脑前的人一按就绕过了
+  await host.evaluate(`openInternal('settings'); 'opened'`);
+  await waitUntil(() => host.evaluate('!!document.querySelector("#space-lock-card [data-hello-state]")'), 15000, '回到设置页');
+  await host.evaluate(`(() => { const b=[...document.querySelectorAll('#space-lock-card button')].find((x)=>/取消口令/.test(x.textContent));
+    b.click(); return b.textContent; })()`);
+  await waitUntil(() => host.evaluate('!!document.querySelector("#pinmodal-ok")'), 15000, '取消口令弹窗');
+  await host.evaluate(`document.querySelector('#pinmodal-0').value='99999'; document.querySelector('#pinmodal-ok').click(); 'sent'`);
+  const offWrong = await waitUntil(() => host.evaluate(`(() => { const t=document.querySelector('#pinmodal-error').textContent;
+    return /PIN 错误/.test(t) ? t : null; })()`), 15000, '错 PIN 终态提示');
+  check('原 PIN 输错时取消不了（弹窗留着、档位没动）', /PIN 错误/.test(offWrong)
+    && (await host.bridge('space:lockStatus', {})).mode === 'PIN', offWrong);
+  await host.evaluate(`(() => { document.querySelector('#pinmodal-0').value=${JSON.stringify(PRIV_PIN)};
+    document.querySelector('#pinmodal-ok').click(); return 'sent'; })()`);
+  await waitUntil(() => host.evaluate(`document.querySelector('#space-lock-card [data-hello-state]').dataset.mode==='FOLLOW_LOGIN'`), 25000, '档位回到跟随登录');
+  const freed = await host.bridge('space:switch', { target: 'PRIVATE' });
+  check('取消口令后不交凭证就能进，独立空间的数据还读得回（换档没动密文）',
+    freed.space === 'PRIVATE' && !freed.denied && await host.evaluate(`document.body.classList.contains("space-private")`), freed);
+  const canary = await host.bridge('bookmarks:list');
+  check('之前写进独立空间那条书签还在', canary.some((b) => b.url === SECRET_URL), canary.map((b) => b.url));
+  await host.bridge('space:switch', { target: 'MAIN' });
 
   // 12) 越界切空间：直接 activate 一个独立空间的标签，不许把当前空间带过去
   await host.bridge('tabs:action', { cmd: 'activate', id: privTabId });
@@ -552,7 +625,7 @@ async function main() {
   check('无痕标签里 GM_openInTab 开出的标签仍是无痕', gmInc?.incognito === true && gmInc?.space === 'MAIN', { incognito: gmInc?.incognito, space: gmInc?.space });
 
   // 14) 主空间后台标签跑脚本时当前空间已是独立空间：新标签要落回主空间
-  await host.bridge('space:switch', { target: 'PRIVATE', pin: PRIV_PIN });
+  await host.bridge('space:switch', { target: 'PRIVATE' });  // 已降到「跟随 Windows 登录」档，不交凭证
   const base = await host.evaluate('({ ...state.tabCountBySpace })');
   checkControl('基线标签数拿得到（两个空间各有）', base.MAIN >= 1 && base.PRIVATE >= 1, base);
   await host.bridge('tabs:action', { cmd: 'navigate', id: mainTabId, url: `http://127.0.0.1:${PORT}/gmopen?from=mainbg` });
@@ -889,10 +962,13 @@ async function coldStartPhase(PORT) {
   }, null, 1), 'utf8');
 
   const { host, logPath } = await launch(dir, 'electron-coldstart.log');
-  // 后台标签没有 CDP 页面目标，「加载过没有」只能看它自己落的分库历史
-  const privHistoryFile = path.join(dir, 'history-private.json');
+  // 后台标签没有 CDP 页面目标，「加载过没有」只能看它自己落的分库历史。
+  // 独立空间那一份现在是密文，直接 grep 原文件永远「干净」—— 取证必须用同一把登录钥匙解开再读，
+  // 不然「没加载」这个结论是假的（磁盘搜不到 ≠ 库里没有）。
+  const ring = await createKeyRing(dir);
+  const privUrls = () => new DataStore(dir, { cipher: (s, n) => ring.cipher(s, n) }).listHistory(0, 'PRIVATE').map((h) => h.url);
+  const privLoaded = () => privUrls().some((u) => u.includes('arm=coldpriv'));
   const mainHistoryFile = path.join(dir, 'history.json');
-  const privLoaded = () => fs.existsSync(privHistoryFile) && fs.readFileSync(privHistoryFile, 'utf8').includes('arm=coldpriv');
 
   const coldMain = await waitForTarget((t) => t.url.includes('arm=coldmain') && t.type === 'page', 30000);
   const coldMainSess = await CdpSession.open(coldMain.webSocketDebuggerUrl);
@@ -910,7 +986,7 @@ async function coldStartPhase(PORT) {
   const counts0 = await host.evaluate('({ ...state.tabCountBySpace })');
   check('独立空间那条只是记着：徽标数得出，页面却没在跑', counts0.PRIVATE === 1 && counts0.MAIN === 1, counts0);
   await sleep(2000);
-  check('没验证过就没有独立空间的页面在跑（独立空间历史里干净）', privLoaded() === false, { file: fs.existsSync(privHistoryFile) });
+  check('没验证过就没有独立空间的页面在跑（解开密文后历史里干净）', privLoaded() === false, { file: fs.existsSync(path.join(dir, 'history-private.json')), keySource: ring.source });
   check('也没被错恢复到主空间（主空间历史里没有它）', !fs.readFileSync(mainHistoryFile, 'utf8').includes('arm=coldpriv'));
 
   const blind = await host.bridge('space:switch', { target: 'PRIVATE' });
@@ -925,6 +1001,11 @@ async function coldStartPhase(PORT) {
   const privProbe = await readProbe(privSess);
   check('验证过了才把那条标签加载出来', privProbe.arm === 'coldpriv', privProbe);
   check('它落在独立空间自己的 Cookie 桶里', privProbe.cookie === 'jbmark=coldpriv', privProbe.cookie);
+  // [control] 同一个解密通道必须证明「窗内会写」：进得去之后这一条要翻成 true，
+  // 否则上面那两条「没加载」只是通道本身读不到东西
+  const loadedIn = await waitUntil(() => (privLoaded() ? true : null), 15000, '验证后独立空间历史解得开、且有那条')
+    .catch(() => false);
+  check('解得开独立空间历史，进来后那条真的落了库（取证通道自证）', loadedIn === true, privUrls());
 
   const tabsFile = JSON.parse(fs.readFileSync(path.join(dir, 'open-tabs.json'), 'utf8'));
   check('待恢复的条目没被这次写入抹掉', tabsFile.items.some((i) => i.space === 'PRIVATE' && /arm=coldpriv/.test(i.url)), tabsFile.items);

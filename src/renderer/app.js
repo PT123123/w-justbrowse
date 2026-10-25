@@ -77,14 +77,15 @@ function applySpace() {
     ? `切回主空间（独立空间还有 ${state.tabCountBySpace.PRIVATE || 0} 个标签）`
     : `切到独立空间（主空间还有 ${state.tabCountBySpace.MAIN || 0} 个标签）${needAuth ? ' · 需要验证' : ''}`;
   pill.dataset.other = other;
+  // 菜单里那一项跟着当前空间改字：顶栏胶囊写的是「我在哪儿」，菜单写的是「点了去哪儿」
+  $('#menu-space-label').textContent = isPrivateSpace() ? '切回主空间' : '🔒 进入独立空间';
+  $('#menu-space-hint').textContent = isPrivateSpace()
+    ? `${state.tabCountBySpace.MAIN || 0} 个标签在主空间`
+    : needAuth ? '要输 PIN' : '跟着 Windows 登录';
 }
 
-/** 进独立空间要不要验证：设过 PIN，或开了可用的 Windows Hello */
-const needsSpaceAuth = () => {
-  const lock = state.spaceLock;
-  if (!lock) return false;
-  return lock.privateConfigured || (lock.helloEnabled && lock.hello.available);
-};
+/** 进独立空间要不要问口令：只有 PIN 档要问；「跟随 Windows 登录」档的闸门在 DPAPI 钥匙那边 */
+const needsSpaceAuth = () => state.spaceLock ? state.spaceLock.mode === 'PIN' : false;
 
 /** Hello 用不了时怎么说：把原因摊开，别让人以为锁坏了 */
 function helloHint(lock) {
@@ -103,14 +104,18 @@ async function switchSpace(target) {
 }
 
 /**
- * 进独立空间一律先弹对话框：PIN 是主路，Windows Hello 做成按钮（可用时才出现）。
- * 与 Android 的差别说明：安卓的系统弹窗一定看得见，PC 上非打包进程调 UserConsentVerifier
- * 不保证能弹出界面（本机实测：请求挂住到超时，屏幕没有窗口），
- * 所以不在点按钮的瞬间替用户去等一个可能不来的系统框。
+ * 进独立空间：默认档「跟随 Windows 登录」不问口令，直接切 —— 能不能切由主进程那把 DPAPI 钥匙决定，
+ * 钥匙取不到（换过 Windows 账户）才会掉回验证框。开了 PIN 档才弹框，Hello 做成框里的按钮：
+ * 安卓的系统弹窗一定看得见，PC 上非打包进程调 UserConsentVerifier 不保证弹（本机实测请求挂到超时、
+ * 屏幕没有窗口），所以不在点按钮的瞬间替用户去等一个可能不来的系统框。
  */
 async function enterPrivateSpace() {
-  const lock = await jbi.invoke('space:lockStatus', {});
-  state.spaceLock = lock;
+  const lock = state.spaceLock = await jbi.invoke('space:lockStatus', {});
+  if (lock.mode !== 'PIN') {
+    const r = await jbi.invoke('space:switch', { target: 'PRIVATE' });
+    if (!r.denied) { toast(`已切到${r.label}`); return; }
+    return spaceLockDialog(lock, lock.privateConfigured ? 'unlock' : 'setup', r.error || null);
+  }
   return spaceLockDialog(lock, lock.privateConfigured ? 'unlock' : 'setup', helloHint(lock) || null);
 }
 
@@ -450,10 +455,12 @@ menuPanel.addEventListener('click', async (e) => {
   const map = {
     newtab: () => jbi.invoke('tabs:action', { cmd: 'new' }),
     incognito: () => jbi.invoke('tabs:action', { cmd: 'newIncognito' }),
+    space: () => switchSpace(isPrivateSpace() ? 'MAIN' : 'PRIVATE'),
     bookmarks: () => openInternal('bookmarks'),
     history: () => openInternal('history'),
     downloads: () => openInternal('downloads'),
     passwords: () => openInternal('passwords'),
+    import: () => openInternal('import'),
     scripts: () => openInternal('scripts'),
     sync: () => openInternal('sync'),
     settings: () => openInternal('settings'),
@@ -524,6 +531,7 @@ function renderInternalPage(url) {
     home: renderHome, history: renderHistoryPage, bookmarks: renderBookmarksPage,
     passwords: renderPasswordsPage, scripts: renderScriptsPage, sync: renderSyncPage,
     settings: renderSettingsPage, downloads: renderDownloadsPage, about: renderAboutPage,
+    import: renderImportPage,
   }[name] || renderHome)(page);
 }
 
@@ -666,7 +674,7 @@ function renderBookmarksPage(page) {
   }
   for (const b of state.bookmarks) {
     const row = el('div', 'list-item');
-    row.innerHTML = `<div class="li-main"><div class="li-title">${esc(b.title || b.url)}</div><div class="li-sub">${esc(b.url)}</div></div>`;
+    row.innerHTML = `<div class="li-main"><div class="li-title">${esc(b.title || b.url)}</div><div class="li-sub">${esc(b.url)}${b.folder ? ` · ${esc(b.folder)}` : ''}</div></div>`;
     const open = el('button', 'btn ghost', '打开');
     open.onclick = () => navigateActive(b.url);
     const del = el('button', 'btn danger', '删除');
@@ -746,6 +754,118 @@ function renderPasswordsPage(page) {
     listCard.appendChild(row);
   }
   function render() { renderInternalPage(INTERNAL_PREFIX + 'passwords'); }
+}
+
+/** ===== 从其他浏览器导入 ===== */
+
+async function renderImportPage(page) {
+  page.appendChild(el('h1', '', `从其他浏览器导入 · ${spaceName()}`));
+  page.appendChild(el('p', 'muted',
+    `来源只读、不改动；导入写进「${spaceName()}」这一份库。要放进独立空间，先验证进来到独立空间里再导 —— 主空间的身份进不了独立空间的库。`));
+
+  const listCard = el('div', 'card');
+  listCard.innerHTML = '<div class="empty">正在扫描本机浏览器档案…</div>';
+  page.appendChild(listCard);
+
+  const fileCard = el('div', 'card');
+  fileCard.innerHTML = '<h2 style="margin-top:0">用文件导入</h2>';
+  const fileRow = el('div', 'row');
+  const bmFile = el('button', 'btn ghost', '书签文件（HTML / Bookmarks JSON）');
+  bmFile.onclick = async () => {
+    bmFile.disabled = true;
+    const r = await jbi.invoke('import:bookmarksFile', {}).finally(() => { bmFile.disabled = false; });
+    if (!r) return;
+    toast(`书签：新增 ${r.result.added} 条，跳过 ${r.result.skipped} 条（同网址已存在）`);
+    await refreshData();
+  };
+  const pwFile = el('button', 'btn ghost', '密码 CSV（浏览器「导出密码」）');
+  pwFile.onclick = async () => {
+    pwFile.disabled = true;
+    const r = await jbi.invoke('import:passwordsFile', {}).finally(() => { pwFile.disabled = false; });
+    if (!r) return;
+    if (r.error) return toast(r.error, true);
+    toast(`密码：新增 ${r.result.added} 条，跳过 ${r.result.skipped} 条`);
+    await refreshData();
+  };
+  fileRow.appendChild(bmFile);
+  fileRow.appendChild(pwFile);
+  fileCard.appendChild(fileRow);
+  fileCard.appendChild(el('div', 'muted', '密码只能走 CSV：Chromium 系在 Windows 上把口令做成应用绑定加密，第三方解不开，也不该去解。'));
+  page.appendChild(fileCard);
+
+  let scan;
+  try {
+    scan = await jbi.invoke('import:scan', {});
+  } catch (e) {
+    listCard.innerHTML = '';
+    listCard.appendChild(el('div', 'empty', `扫描失败：${esc(e.message || String(e))}`));
+    return;
+  }
+  listCard.innerHTML = '';
+  if (!scan.profiles.length) {
+    listCard.appendChild(el('div', 'empty', '没扫到 Brave / Chrome / Edge / Chromium / Vivaldi / Opera 的档案。上面的文件导入不受影响。'));
+    return;
+  }
+
+  for (const p of scan.profiles) {
+    const card = el('div', 'card');
+    card.innerHTML = `<h2 style="margin-top:0">${esc(p.browser)} · ${esc(p.profile)}</h2>`;
+    const pick = (label, key, count, extra, enabled) => {
+      const row = el('div', 'row');
+      row.style.margin = '8px 0';
+      const cb = el('input');
+      cb.type = 'checkbox';
+      cb.checked = enabled;
+      cb.disabled = !enabled;
+      const text = el('div', 'grow');
+      text.appendChild(el('div', '', `${label}：${count} 条${extra ? ` · ${extra}` : ''}`));
+      row.appendChild(cb);
+      row.appendChild(text);
+      card.appendChild(row);
+      return cb;
+    };
+    const bm = pick('书签', 'bookmarks', p.bookmarks.count, `${p.bookmarks.folders} 个文件夹`, p.bookmarks.ok && p.bookmarks.count > 0);
+    const hi = pick('历史', 'history', p.history.count, '', p.history.ok && p.history.count > 0);
+    if (p.passwords.count) {
+      const note = p.passwords.appBound === p.passwords.count
+        ? `${p.passwords.count} 条都是应用绑定加密，这里读不出来 —— 在原浏览器「密码 → 导出密码」拿 CSV，再用上面的文件导入。`
+        : `${p.passwords.count} 条，其中 ${p.passwords.appBound} 条应用绑定加密读不出来 —— 其余请同样走 CSV 导入。`;
+      card.appendChild(el('div', 'muted', note));
+    }
+    if (!p.bookmarks.count && !p.history.count && !p.passwords.count) {
+      card.appendChild(el('div', 'muted', '这个档案里没有可导的数据。'));
+    }
+    const go = el('button', 'btn', `导入到${scan.spaceLabel}`);
+    go.onclick = async () => {
+      const kinds = { bookmarks: bm.checked, history: hi.checked };
+      if (!kinds.bookmarks && !kinds.history) return toast('至少勾一样', true);
+      go.disabled = true;
+      go.textContent = '导入中…';
+      let r;
+      try {
+        r = await jbi.invoke('import:run', { id: p.id, kinds });
+      } catch (e) {
+        go.disabled = false;
+        go.textContent = `导入到${scan.spaceLabel}`;
+        return toast(`导入失败：${e.message || e}`, true);
+      }
+      go.disabled = false;
+      go.textContent = `导入到${scan.spaceLabel}`;
+      if (r.error) return toast(r.error, true);
+      const parts = [];
+      if (r.bookmarks) parts.push(`书签 +${r.bookmarks.added}（跳过 ${r.bookmarks.skipped}）`);
+      if (r.history) parts.push(`历史 +${r.history.added}（并入 ${r.history.merged}）`);
+      toast(`已导入${r.spaceLabel} · ${parts.join('，')}`);
+      await refreshData();
+    };
+    const actionRow = el('div', 'row');
+    actionRow.appendChild(go);
+    card.appendChild(actionRow);
+    page.appendChild(card);
+  }
+
+  page.appendChild(el('p', 'muted',
+    `本机扫到 ${scan.profiles.length} 个档案 · 当前导入目标：${scan.spaceLabel}`));
 }
 
 /** ===== 脚本页 ===== */
@@ -1105,20 +1225,30 @@ async function renderSpaceLockCard() {
   const lock = state.spaceLock = await jbi.invoke('space:lockStatus', {});
   card.innerHTML = '<h2 style="margin-top:0">独立空间</h2>';
 
+  const follow = lock.mode !== 'PIN';
   const st = el('div', 'muted');
   st.dataset.helloState = lock.hello.state;
+  st.dataset.mode = lock.mode;
   st.dataset.pinConfigured = String(lock.privateConfigured);
   const helloLine = lock.helloEnabled
     ? `Windows Hello：${lock.hello.available ? '可用' : '不可用'} —— ${esc(lock.hello.reason)}`
     : 'Windows Hello：已关闭（下面开关可以再打开）';
-  st.innerHTML = `${lock.privateConfigured
-    ? 'PIN 已设置：每次进独立空间都要输一遍，回到主空间不用；冷启动总在主空间。'
-    : '还没设 PIN：没开 Windows Hello 的话，第一次进独立空间会让你设一个。'}<br>${helloLine}`;
+  const keyLine = lock.keyError
+    ? `<br>本机的主密钥：取不到（${esc(lock.keyError)}）—— 这时候「跟随 Windows 登录」兑现不了，会退回问 PIN。`
+    : `<br>独立空间的书签、历史、密码落盘都用这把钥匙加密（来源：${esc(lock.keySource)}）。`
+      + '换别的 Windows 账户、把资料目录拷走都读不出来。';
+  st.innerHTML = `${follow
+    ? '现在<b>不再问第二个口令</b>：独立空间跟着你的 Windows 登录走 —— 登着就能进，没登就只有一堆解不开的密文。'
+      + '代价要说清楚：别人用你这台<b>已经登录</b>的电脑打开浏览器，照样能看见。<br>'
+      + '想连这一点也挡住，就改成要 PIN。'
+    : '现在每次进独立空间都要输 PIN，切回主空间不用；冷启动总在主空间。<br>'
+      + '忘了 PIN 没法找回，只能输原 PIN 取消，或删掉资料目录里的 space-lock.json。'
+  }${keyLine}<br>${helloLine}`;
   card.appendChild(st);
 
   const helloRow = el('div', 'row');
   helloRow.style.margin = '10px 0 4px';
-  helloRow.appendChild(el('div', 'grow', '<div>用 Windows Hello 验证</div><div class="muted">可用时验证对话框里多一个按钮，点它走系统 PIN / 指纹 / 人脸；不点就用下面的 PIN</div>'));
+  helloRow.appendChild(el('div', 'grow', '<div>用 Windows Hello 验证</div><div class="muted">开了 PIN 时，验证对话框里多一个按钮，点它走系统 PIN / 指纹 / 人脸</div>'));
   const sw = el('label', 'switch');
   sw.innerHTML = `<input type="checkbox" ${lock.helloEnabled ? 'checked' : ''}><span class="track"></span>`;
   sw.querySelector('input').onchange = async (e) => {
@@ -1130,13 +1260,13 @@ async function renderSpaceLockCard() {
 
   const btnRow = el('div', 'row');
   btnRow.style.marginTop = '8px';
-  const pinBtn = el('button', 'btn ghost', lock.privateConfigured ? '修改 PIN' : '设置 PIN');
+  const pinBtn = el('button', 'btn ghost', lock.privateConfigured ? '修改 PIN' : '设置 PIN，进空间要输');
   pinBtn.onclick = () => pinDialog(lock);
   btnRow.appendChild(pinBtn);
-  if (lock.privateConfigured) {
-    const rmBtn = el('button', 'btn ghost', '关闭 PIN 锁');
-    rmBtn.onclick = () => removePinDialog(lock);
-    btnRow.appendChild(rmBtn);
+  if (!follow) {
+    const offBtn = el('button', 'btn ghost', '取消口令，改成跟随 Windows 登录');
+    offBtn.onclick = () => removePinDialog(lock);
+    btnRow.appendChild(offBtn);
   }
   const recheck = el('button', 'btn ghost', '重新检测 Windows Hello');
   recheck.onclick = async () => {
@@ -1206,17 +1336,22 @@ function pinModal({ title, note, specs, okLabel, onOk, after }) {
 }
 
 function pinDialog(lock) {
+  const needCurrent = lock.privateConfigured;
   const specs = [];
-  if (lock.privateConfigured) specs.push({ placeholder: '原 PIN' });
+  if (needCurrent) specs.push({ placeholder: '原 PIN' });
   specs.push({ placeholder: `新 PIN（至少 ${lock.minPinLength} 位）` }, { placeholder: '再输一遍确认' });
   pinModal({
-    title: lock.privateConfigured ? '修改独立空间 PIN' : '设置独立空间 PIN',
-    note: lock.privateConfigured
+    title: needCurrent ? '修改独立空间 PIN' : '设置独立空间 PIN',
+    note: needCurrent
       ? '改完下次进独立空间就用新 PIN；忘了没法找回。'
       : `至少 ${lock.minPinLength} 位；口令只存随机盐 + PBKDF2 哈希，明文不落盘，忘了没法找回。`,
     specs,
     okLabel: '保存',
-    onOk: async ([current, next, again]) => {
+    // 第一次设 PIN 时没有「原 PIN」那一栏，字段整体往前挪一位
+    onOk: async (values) => {
+      const current = needCurrent ? values[0] : null;
+      const next = values[needCurrent ? 1 : 0];
+      const again = values[needCurrent ? 2 : 1];
       if (next.length < lock.minPinLength) return { ok: false, error: `PIN 至少 ${lock.minPinLength} 位` };
       if (next !== again) return { ok: false, error: '两次输入不一样' };
       const r = await jbi.invoke('space:setPin', { pin: next, currentPin: current || null });
@@ -1228,15 +1363,20 @@ function pinDialog(lock) {
 
 function removePinDialog(lock) {
   pinModal({
-    title: '关闭 PIN 锁',
-    note: '关闭后独立空间不再要 PIN。如果 Windows Hello 开着，进空间仍会走系统验证。',
+    title: '取消口令验证',
+    note: '改成「跟随 Windows 登录」：进独立空间不再问口令，数据仍用你这把 Windows 登录钥匙加密。'
+      + '要改这一步得先输对现在的 PIN —— 不然坐到你电脑前的人一按就绕过了。',
     specs: [{ placeholder: '当前 PIN' }],
-    okLabel: '关闭 PIN 锁',
+    okLabel: '取消口令验证',
     onOk: async ([pin]) => {
       const r = await jbi.invoke('space:removePin', { pin });
-      return r.ok ? { ok: true, toast: 'PIN 锁已关闭' } : r;
+      return r.ok ? { ok: true, toast: '已改成跟随 Windows 登录' } : r;
     },
-    after: renderSpaceLockCard,
+    after: async () => {
+      state.spaceLock = await jbi.invoke('space:lockStatus', {});
+      applySpace();
+      await renderSpaceLockCard();
+    },
   });
 }
 

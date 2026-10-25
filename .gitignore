@@ -1,6 +1,8 @@
 node_modules/
 dist/
 .smoke/
+.import-probe/
+.keyring-probe/
 *.log
 smoke*.png
 push-body.json

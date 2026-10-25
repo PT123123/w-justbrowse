@@ -14,6 +14,7 @@ const path = require('path');
 const { DataStore, SPACE_MAIN, SPACE_PRIVATE } = require('./store');
 const { SecureStore } = require('./securestore');
 const { SpaceLock } = require('./spacelock');
+const { createKeyRing } = require('./keyring');
 const { AdBlock } = require('./adblock/interceptor');
 const { DarkMode } = require('./darkmode/injector');
 const { UserScriptEngine } = require('./userscripts/engine');
@@ -33,6 +34,18 @@ let store = null;
 let tabManager = null;
 let sync = null;
 let dark = null;
+
+/**
+ * DPAPI 取主密钥要起一个 PowerShell（实测 0.5s 上下），所以在这里就开始，跟 Electron 自己的初始化并跑；
+ * whenReady 里再 await，窗口通常不会因为这一步多等。
+ */
+const keyRingPromise = (() => {
+  try {
+    return createKeyRing(app.getPath('userData'));
+  } catch (e) {
+    return Promise.resolve({ key: null, source: 'unavailable', error: e.message, usable: false, cipher: () => null });
+  }
+})();
 
 function createWindow() {
   const settings = store.settings.data;
@@ -86,11 +99,13 @@ function createWindow() {
   });
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   const userDataDir = app.getPath('userData');
-  store = new DataStore(userDataDir);
-  const secureStore = new SecureStore(userDataDir);
-  const spaceLock = new SpaceLock(userDataDir);
+  const keyRing = await keyRingPromise;
+  console.log(`[keyring] 主密钥来源=${keyRing.source} 可用=${keyRing.usable}${keyRing.error ? ' ' + keyRing.error : ''}`);
+  store = new DataStore(userDataDir, { cipher: (space, name) => keyRing.cipher(space, name) });
+  const secureStore = new SecureStore(userDataDir, keyRing.key);
+  const spaceLock = new SpaceLock(userDataDir, keyRing);
   store.setPasswords(secureStore.load(SPACE_MAIN), SPACE_MAIN);
   store.setPasswords(secureStore.load(SPACE_PRIVATE), SPACE_PRIVATE);
 

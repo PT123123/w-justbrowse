@@ -624,6 +624,7 @@ function internalTitle(url) {
   const titles = {
     home: '主页', history: '历史记录', bookmarks: '书签', passwords: '密码管理',
     scripts: '脚本管理', sync: '局域网同步', settings: '设置', downloads: '下载管理', about: '关于',
+    import: '从其他浏览器导入',
   };
   return titles[name] || name;
 }

@@ -12,15 +12,16 @@ JustBrowse 浏览器的 Windows 端 —— Electron 套壳实现，与 Android �
 | 主页导航 + 常用站点 | 同一份 DefaultSites | 同一份 DefaultSites（27 个站点） |
 | 搜索引擎 | 谷歌/必应/DuckDuckGo/百度 | 相同四选一，相同模板 |
 | 书签 / 历史 | Room | JSON 存储（字段语义一致，按 URL 去重 + visitCount） |
-| 密码管理 | Keystore 加密落盘 | 机器密钥文件 AES-GCM 落盘 |
+| 密码管理 | Keystore 加密落盘 | 主密钥（DPAPI 包裹，绑当前 Windows 登录）+ AES-GCM 落盘 |
 | 油猴脚本 | 自研 GM 桥（SharedPreferences 存值） | 隔离世界注入 + IPC GM 桥（JSON 存值） |
 | 广告过滤 | EasyList 子集 + CSS 注入 | 同一子集语义 + 同一份内置兜底规则 + 可拉取完整 EasyList |
 | 深色模式 | SYSTEM/LIGHT/DARK + AMOLED，默认跟随系统 | 相同枚举 + `nativeTheme`，**出厂默认 DARK**；另有「网页强制深色」（CSS 反相，两层：document-start 早期反相 + 智能判定），默认开 |
 | **局域网同步** | Ktor Server + NSD + LWW | **Node HTTP + mDNS(bonjour) + LWW（协议 1:1）** |
-| **独立空间** | PIN/生物识别 + 独立库 + MULTI_PROFILE | **已实现**：`persist:private` 会话 + 独立历史/书签/密码库，脚本与广告过滤共享；进空间要验证（应用内 PIN：PBKDF2 21 万轮，明文不落盘；Windows Hello 走 PowerShell 桥，可用时在对话框里给按钮）；**冷启动恢复的独立空间标签在验证通过前一个都不加载**，切换与开新标签都不许跨空间 |
+| **独立空间** | PIN/生物识别 + 独立库 + MULTI_PROFILE | **已实现**：`persist:private` 会话 + 独立历史/书签/密码库（**这三份密文落盘**，钥匙绑当前 Windows 登录），脚本与广告过滤共享；进空间两档验证——默认「跟随 Windows 登录」不再要第二个口令，也可以改成应用内 PIN（PBKDF2 21 万轮，明文不落盘；Windows Hello 走 PowerShell 桥，可用时在验证框里给按钮）；**冷启动恢复的独立空间标签在验证通过前一个都不加载**，切换与开新标签都不许跨空间 |
 | 「启用 JavaScript」 | `WebSettings.javaScriptEnabled` | 桌面端没有对应开关，改成给标签挂 CDP（`Emulation.setScriptExecutionDisabled {value:true}`）；关掉后 DevTools/密码填充/深色的智能判定让路，油猴脚本与广告过滤照旧 |
+| 从其他浏览器导入 | 无（Android 靠系统文件） | **已实现**：读 Brave/Chrome/Edge/Chromium/Vivaldi/Opera 的 `Bookmarks`(JSON) 与 `History`(SQLite)，或任意浏览器导出的书签 HTML；落在当前空间那一份库里。密码只认对方「导出密码」的 CSV——`Login Data` 里的口令值是应用绑定加密（v20），第三方解不开也不去解 |
 
-空间与深色的设计取舍、与 Android 的三处有意差异、实测数字见 [docs/spaces-and-dark-mode.md](docs/spaces-and-dark-mode.md)。
+空间与深色的设计取舍、与 Android 的三处有意差异、实测数字见 [docs/spaces-and-dark-mode.md](docs/spaces-and-dark-mode.md)；导入的三条通道、只读 SQLite 子集解析器与真环境数字见 [docs/browser-import.md](docs/browser-import.md)。
 
 ## 数据互通（核心）
 
@@ -61,7 +62,9 @@ just dist            # 打包 NSIS 安装包（dist/JustBrowse-Setup-x.y.z.exe�
 
 免安装部署（这台机器实际走的一条）：`npm run dist` 之后把 `dist\win-unpacked\` 整目录拷进 `C:\workshop\w-justbrowse-<版本号>\`，双击其中的 `JustBrowse.exe` 即便携版 —— 数据目录仍是 `%APPDATA%\JustBrowse`，不用装 NSIS 包，也不用签名。
 
-真环境验收（`npm run smoke`，免手动）：起一个真实 Electron，`--user-data-dir` 指到临时沙箱，本地起站发「白底/黑底/开关」双臂页，用 CDP 通过 `jbi` 桥驱动，**104 项断言**逐条量数字并截图，产物落 `.smoke/<时间戳>/`（`results.json` + PNG + 两轮主进程日志）。跑两轮进程：第二轮换新沙箱、预先钉好 PIN 与「上次开着的标签」，专测冷启动有没有把没验证过的独立空间页面加载出来。隐藏标签没有 CDP 页面目标，这类判定改看它自己落盘的分库历史；每条取证通道都配一条 control 自证，control 红就当场中止。设置页每条开关都有开/关双臂（图片、DNT、缩放、广告过滤、搜索引擎、强制深色×关脚本），只有需要点原生对话框的「询问下载位置」没有。起进程前先验 CDP 端口是空的——端口被上一轮跑剩的 electron 占着时，拿到的每个「目标」都来自那个旧实例。识别锁这一路只走应用内 PIN 与 Hello 可用性查询，不会弹系统验证窗。跑完会比对 `%APPDATA%\JustBrowse` 的快照，沙箱没隔离住直接判失败。截图用 [tools/pngstats.js](tools/pngstats.js) 解像素，「黑不黑、字看不看得见」是数出来的不是看出来的。
+真环境验收（`npm run smoke`，免手动）：起一个真实 Electron，`--user-data-dir` 指到临时沙箱，本地起站发「白底/黑底/开关」双臂页，用 CDP 通过 `jbi` 桥驱动，**116 项断言**逐条量数字并截图，产物落 `.smoke/<时间戳>/`（`results.json` + PNG + 两轮主进程日志）。跑两轮进程：第二轮换新沙箱、预先钉好 PIN 与「上次开着的标签」，专测冷启动有没有把没验证过的独立空间页面加载出来。隐藏标签没有 CDP 页面目标，这类判定改看它自己落盘的分库历史（独立空间那份是密文，取证要走同一把登录钥匙解开读，并且配一条「进来之后确实读得到」的 control 自证）；每条取证通道都配一条 control 自证，control 红就当场中止。设置页每条开关都有开/关双臂（图片、DNT、缩放、广告过滤、搜索引擎、强制深色×关脚本），只有需要点原生对话框的「询问下载位置」没有。起进程前先验 CDP 端口是空的——端口被上一轮跑剩的 electron 占着时，拿到的每个「目标」都来自那个旧实例。识别锁这一路只走应用内 PIN 与 Hello 可用性查询，不会弹系统验证窗。跑完会比对 `%APPDATA%\JustBrowse` 的快照，沙箱没隔离住直接判失败。截图用 [tools/pngstats.js](tools/pngstats.js) 解像素，「黑不黑、字看不看得见」是数出来的不是看出来的。
+
+另有两把专门的真环境门：`node tools/import-probe.js`（19 项，导 Brave 档案 + 空间不串）、`node tools/keyring-probe.js`（13 项，跨进程真 DPAPI：钥匙取到/迁移/包裹串改一个字节就解不开）。
 
 老的内嵌钩子（在应用进程内截图退出）仍然可用：
 
@@ -78,9 +81,11 @@ JB_SMOKE=out.png JB_SMOKE_SERVER=1 JB_SMOKE_URL=https://example.com npx electron
 src/main/
   main.js             入口与装配
   tabs.js             TabManager（WebContentsView 标签 + 快捷键 + 右键菜单 + 密码填充）
-  store.js            JSON 数据存储（书签/历史/脚本/GM 值/设置，原子写入）
-  securestore.js      密码落盘加密（机器密钥 + AES-GCM）
-  spacelock.js        独立空间验证锁（PIN：PBKDF2 盐+哈希；Windows Hello 经 PowerShell 桥）
+  store.js            JSON 数据存储（书签/历史/脚本/GM 值/设置，原子写入；独立空间那几份走密文）
+  dpapi.js            DPAPI 桥（PowerShell P/Invoke，主密钥绑当前 Windows 登录）
+  keyring.js          主密钥 + HKDF 子密钥 + AES-256-GCM 信封（独立空间落盘加密）
+  securestore.js      密码落盘加密（同一把主密钥 + AES-GCM；取不到钥匙就只读不写）
+  spacelock.js        独立空间验证锁（两档：跟随 Windows 登录 / 应用内 PIN；Hello 经 PowerShell 桥）
   ipc.js              IPC 总线（渲染层 ↔ 主进程）
   downloads.js        下载管理
   darkmode/           网页强制深色（document-start 早期反相 + 智能判定，照 Android DarkModeInjector）
@@ -103,8 +108,13 @@ docs/                 同步协议、空间与深色模式设计记录
 - Android 端脚本是内存态（重启即空），PC 端是持久化的；从 PC 推送脚本到手机后，手机侧需保持进程存活才有效。
 - GM 值（GM_setValue 的数据）不在同步协议内，两端各自存储。
 - **同步固定读写主空间**：协议里没有空间字段，独立空间的历史/书签/密码不出本机（Android 端是「当前在哪个空间就同步哪个空间」，这点 PC 有意更严）。
-- 独立空间的 Windows Hello 只能「请求」，不能保证弹出：本机实测 `Available` 但 `RequestVerificationAsync` 60s 挂住、屏幕无窗口（非打包进程调 WinRT `UserConsentVerifier` 的不可靠处）。所以系统验证做成对话框里的可选按钮，应用内 PIN 才是必选路径。
-- PIN 忘了没有找回途径：只能删 `%APPDATA%\JustBrowse\space-lock.json` 解锁（数据不丢，锁没了）。
+- **「跟随 Windows 登录」这一档防不了坐在你电脑前的人**：只要这个账户登着，独立空间就能进、里面就看得见。它防的是拷走 `%APPDATA%\JustBrowse`、拔盘、换 Windows 账户 —— 那些情况下拿到的只是解不开的密文。要连登录着的会话也挡住，就去设置页改成 PIN。
+- **换 Windows 账户就读不回独立空间**（设计如此）：主密钥是 DPAPI 的 CurrentUser + 应用熵，别的账户解不开；这时私密库会被标成「解不开」，界面如实报、**一律拒写**，不会拿空库盖掉你的数据。
+- 0.1.x 升上来时，那份明文老密钥没有直接删，改名躺在 `%APPDATA%\JustBrowse\secret.key.plain-old`（迁移按「先隔离再确认」的规矩走）。**只要它还在，读到这个目录的人就不需要 DPAPI**：确认书签/历史都能正常打开后自己删掉它，删了不影响任何功能。
+- **拿不到 Windows 登录口令**：本机实测 `LogonUser` 对空密码与任意密码都返回 1326（这台机器是 passwordless 的微软账户登录，压根没有可比对的 Windows 密码），所以「用 win 的用户密码验一下」这条路在应用里走不通，落成了上面那档。
+- 独立空间的 Windows Hello 只能「请求」，不能保证弹出：本机实测 `Available` 但 `RequestVerificationAsync` 60s 挂住、屏幕无窗口（非打包进程调 WinRT `UserConsentVerifier` 的不可靠处）。所以系统验证做成验证框里的可选按钮，PIN 才是必选路径。
+- PIN 忘了没有找回途径：只能删 `%APPDATA%\JustBrowse\space-lock.json` 解锁（数据不丢，锁没了）。取消口令验证这一动作本身要先输对现在的 PIN。
+- 导入别的浏览器数据时**密码只能走对方「导出密码」的 CSV**：Windows 上 Chromium 系把 `Login Data` 里的口令值做成应用绑定加密（前缀 `v20`，本机 Brave 4 条全是、Edge 347 条里 334 条），`Local State` 里那把 DPAPI 钥匙只对应旧版 `v10`，拿它解 `v20` 实测 4 条全部 GCM tag 校验失败 —— 硬绕这一层属于绕锁，不做。书签与历史是直读的（`Bookmarks` JSON / `History` 的 `urls` 表），只读不写。细节与真环境数字见 [docs/browser-import.md](docs/browser-import.md)。
 - 强制深色是 CSS 反相：站点自己的半透明黑色遮罩会被反成浅灰（知乎登录弹窗那类），这是 CSS 方案的固有代价。
 
 ## 与 Android 端的协议变更记录

@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('jb', {
       'history:list', 'history:remove', 'history:clear',
       'passwords:list', 'passwords:add', 'passwords:remove', 'passwords:reveal', 'passwords:fill',
       'scripts:list', 'scripts:source', 'scripts:importFile', 'scripts:importSource', 'scripts:toggle', 'scripts:remove',
+      'import:scan', 'import:run', 'import:bookmarksFile', 'import:passwordsFile',
       'settings:get', 'settings:set',
       'sync:getState', 'sync:startServer', 'sync:stopServer', 'sync:startDiscovery', 'sync:stopDiscovery',
       'sync:connect', 'sync:selectPeer', 'sync:pull', 'sync:push', 'sync:setVault', 'sync:generatePassphrase',

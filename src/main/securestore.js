@@ -13,24 +13,14 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const KEY_FILE = 'secret.key';
 const PASSWORD_FILE = { MAIN: 'passwords.bin', PRIVATE: 'passwords-private.bin' };
 
-function loadOrCreateKey(dir) {
-  const file = path.join(dir, KEY_FILE);
-  try {
-    const key = fs.readFileSync(file);
-    if (key.length === 32) return key;
-  } catch (_) { /* first run */ }
-  const key = crypto.randomBytes(32);
-  fs.writeFileSync(file, key, { mode: 0o600 });
-  return key;
-}
-
 class SecureStore {
-  constructor(dir) {
+  /** 主密钥由 keyring（DPAPI）在启动时取好交进来；拿不到就整库只读，绝不静默换一把新的 */
+  constructor(dir, key) {
     this.dir = dir;
-    this.key = loadOrCreateKey(dir);
+    this.key = Buffer.isBuffer(key) && key.length === 32 ? key : null;
+    this.lastError = this.key ? null : '主密钥不可用：这份密码库是用另一个 Windows 账户加密的，本机解不开';
   }
 
   fileFor(space) {
@@ -39,6 +29,10 @@ class SecureStore {
 
   load(space) {
     const file = this.fileFor(space);
+    if (!this.key) {
+      if (fs.existsSync(file)) console.error(`[secure] ${path.basename(file)} 存在但主密钥不可用，按空库处理`);
+      return [];
+    }
     try {
       if (!fs.existsSync(file)) return [];
       const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -57,6 +51,10 @@ class SecureStore {
   }
 
   save(entries, space) {
+    if (!this.key) {
+      console.error('[secure] 拒写密码库：主密钥不可用');
+      return false;
+    }
     const file = this.fileFor(space);
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv('aes-256-gcm', this.key, iv);
@@ -65,6 +63,7 @@ class SecureStore {
     const tmp = file + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify({ format: 1, iv: iv.toString('base64'), ciphertext: body.toString('base64') }), 'utf8');
     fs.renameSync(tmp, file);
+    return true;
   }
 }
 
