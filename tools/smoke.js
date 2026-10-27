@@ -13,17 +13,18 @@
  * 用法：npm run smoke
  */
 
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
 const net = require('net');
 const os = require('os');
 const path = require('path');
+const zlib = require('zlib');
 const { derive } = require('../src/main/spacelock');
 const { DataStore } = require('../src/main/store');
 const { createKeyRing } = require('../src/main/keyring');
-const { pngStats } = require('./pngstats');
+const { pngStats, decodePng } = require('./pngstats');
 
 const PROJECT = path.join(__dirname, '..');
 const OUT = path.join(PROJECT, '.smoke', String(Date.now()));
@@ -108,11 +109,59 @@ const DNT_PAGE = (arm, dnt) => `<!doctype html><meta charset="utf-8"><title>dnt-
 const ZOOM_PAGE = (arm) => `<!doctype html><meta charset="utf-8"><title>zoom-${arm}</title>
 <body><h1>ZOOM-${arm}</h1></body>`;
 
+/**
+ * 嗅探靶页用的真视频：ffmpeg 生成的 2 秒 32×32 H.264（1832 字节）。
+ * 拿真容器而不是随便一串字节，是为了让 Chromium 真的解出元数据 ——
+ * 「时长」这一条只能由 loadedmetadata 之后的 video.duration 给，假数据永远读不出时长。
+ */
+const MP4 = Buffer.from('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', 'base64');
+
+const M3U8 = (arm) => `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n/hls/seg1.ts?arm=${arm}\n#EXT-X-ENDLIST\n`;
+
+// 嗅探靶页：一条真直链（挂 title + 相对路径封面）+ 一次 m3u8 请求 + 一次分片请求 + 一个 blob: 媒体元素
+// 探针负责自证「四个靶子都真打了」：请求状态、blob 地址、以及元数据读出来的时长
+const SNIFF_PAGE = (arm) => `<!doctype html><meta charset="utf-8"><title>sniff-${arm}</title>
+<body><h1>SNIFF-${arm}</h1>
+<video id="v" preload="auto" muted src="/media/clip.mp4?arm=${arm}" poster="/media/poster.png?arm=${arm}" title="靶片-${arm}"></video>
+<script>
+(async () => {
+  const arm = ${JSON.stringify(arm)};
+  const grab = async (p) => { try { const r = await fetch(p, { cache: 'no-store' }); return r.status; } catch (e) { return 'ERR'; } };
+  const m3u8 = await grab('/hls/master.m3u8?arm=' + arm);
+  const ts = await grab('/hls/seg1.ts?arm=' + arm);
+  const bv = document.createElement('video');
+  bv.src = URL.createObjectURL(new Blob(['nope'], { type: 'video/mp4' }));
+  document.body.appendChild(bv);
+  const v = document.getElementById('v');
+  await new Promise((res) => {
+    const t = setInterval(() => { if (v.duration > 0) { clearInterval(t); res(); } }, 120);
+    setTimeout(() => { clearInterval(t); res(); }, 12000);
+  });
+  const p = document.createElement('div');
+  p.id = 'snifprobe';
+  p.textContent = JSON.stringify({ arm, m3u8, ts, blob: bv.src, dur: v.duration, poster: v.getAttribute('poster') });
+  document.body.appendChild(p);
+})();
+</script></body>`;
+
+// control：同端口、同样有脚本与图片，就是没有视频 → 清单必须是空的
+const NOVID_PAGE = (arm) => `<!doctype html><meta charset="utf-8"><title>novid-${arm}</title>
+<body><h1>NOVID-${arm}</h1><img src="/px.gif?arm=novid-${arm}" alt="">
+<script>fetch('/ping.txt?arm=${arm}', { cache: 'no-store' });</script></body>`;
+
 // 1×1 透明 GIF
 const GIF_1X1 = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
 
+/**
+ * 嗅探清单的封面靶：32×32 纯色 PNG（品红，界面里没有这个颜色）。
+ * 用 1×1 透明 GIF 当封面的话，「画出来了」和「张裂图」在截图上长得一模一样，
+ * 像素门就没法判 —— 所以这里必须是有面积、有颜色的真图。
+ */
+const POSTER_RGB = [255, 0, 214];
+const POSTER = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKUlEQVR4nO3NMQ0AAAgDsPkXiB2mgoOkSf9mM6ciEAgEAoFAIBAIvgQFirBUahvH/2kAAAAASUVORK5CYII=', 'base64');
+
 /** 站点侧记账：图片请求到过哪几臂、每臂收到的 DNT 头是什么（开关有没有落地，看这两个表） */
-const seen = { img: new Map(), dnt: new Map() };
+const seen = { img: new Map(), dnt: new Map(), sniff: new Map() };
 
 function startSite() {
   const server = http.createServer((req, res) => {
@@ -133,6 +182,23 @@ function startSite() {
       seen.img.set(url.searchParams.get('arm') || '?', Date.now());
       res.writeHead(200, { 'content-type': 'image/gif', 'cache-control': 'no-store' });
       res.end(GIF_1X1);
+    } else if (url.pathname === '/sniff') html(SNIFF_PAGE(url.searchParams.get('arm') || '?'));
+    else if (url.pathname === '/novid') html(NOVID_PAGE(url.searchParams.get('arm') || '?'));
+    else if (url.pathname === '/media/clip.mp4') {
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(MP4.length), 'cache-control': 'no-store' });
+      res.end(MP4);
+    } else if (url.pathname === '/media/poster.png') {
+      res.writeHead(200, { 'content-type': 'image/png', 'content-length': String(POSTER.length), 'cache-control': 'no-store' });
+      res.end(POSTER);
+    } else if (url.pathname === '/hls/master.m3u8') {
+      seen.sniff.set(`${url.searchParams.get('arm') || '?'}:m3u8`, Date.now());
+      res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl', 'cache-control': 'no-store' });
+      res.end(M3U8(url.searchParams.get('arm') || '?'));
+    } else if (url.pathname === '/hls/seg1.ts') {
+      // 分片：真实站点几乎都带 video/mp2t 这个响应头，护栏挡不住它就会刷出几百条
+      seen.sniff.set(`${url.searchParams.get('arm') || '?'}:ts`, Date.now());
+      res.writeHead(200, { 'content-type': 'video/mp2t', 'cache-control': 'no-store' });
+      res.end(Buffer.from('fake-mpegts-segment-bytes'));
     } else if (url.pathname === '/ping.txt' || url.pathname === '/ad.js' || url.pathname === '/notad.js') {
       // /ad.js 与 /notad.js 同源同端口，只差一条过滤规则 → 拦住 /ad.js 只能是过滤器干的
       res.writeHead(200, { 'content-type': 'text/plain' });
@@ -186,6 +252,16 @@ class CdpSession {
   async screenshot(file) {
     const { data } = await this.send('Page.captureScreenshot', { format: 'png' });
     fs.writeFileSync(file, Buffer.from(data, 'base64'));
+  }
+
+  /** 只截界面里那一小块（clip 用 CSS 像素）：封面这类「图上一个小方块」的判定要能单独量到颜色 */
+  async screenshotClip(file, clip) {
+    const { data } = await this.send('Page.captureScreenshot', {
+      format: 'png',
+      clip: { x: clip.x, y: clip.y, width: clip.width, height: clip.height, scale: 1 },
+    });
+    fs.writeFileSync(file, Buffer.from(data, 'base64'));
+    return file;
   }
 
   /** chrome UI 里跑 jbi 桥（contextBridge 暴露的最小接口） */
@@ -291,8 +367,12 @@ async function launch(dir, logName) {
   childExit = null;
   const logPath = path.join(OUT, logName);
   const logFile = fs.openSync(logPath, 'w');
+  // 从 Electron 壳里（比如本 CLI）起冒烟会继承 ELECTRON_RUN_AS_NODE=1，
+  // 那时 electron.exe 退化成纯 Node，require('electron') 只返回路径表，主进程第一行就撞死
+  const { ELECTRON_RUN_AS_NODE, ...spawnEnv } = process.env;
   child = spawn(electronBin, [PROJECT, `--remote-debugging-port=${CDP_PORT}`, `--user-data-dir=${dir}`], {
     cwd: PROJECT,
+    env: spawnEnv,
     stdio: ['ignore', logFile, logFile],
   });
   child.on('exit', (code) => { childExit = code; console.log(`[smoke] electron 退出 code=${code}`); });
@@ -318,6 +398,39 @@ function stopApp() {
 
 const rendererErrors = (logPath) => fs.readFileSync(logPath, 'utf8')
   .split(/\r?\n/).filter((l) => l.startsWith('[renderer:'));
+
+/**
+ * 走 PowerShell 读写系统剪贴板 —— 这是被测应用之外的通道，
+ * 「复制」这条动作的成与不成由操作系统说了算，不让主进程自己点头。
+ * （界面里的 navigator.clipboard.readText() 用不了：那个窗口在冒烟期间没有焦点。）
+ */
+function readClipboard() {
+  try {
+    return execFileSync('powershell.exe', ['-NoProfile', '-Sta', '-Command', 'Get-Clipboard -Raw'], { encoding: 'utf8' }).replace(/\r?\n+$/, '');
+  } catch (_) { return null; }
+}
+
+function writeClipboard(value) {
+  try {
+    execFileSync('powershell.exe', ['-NoProfile', '-Sta', '-Command', 'Set-Clipboard -Value $env:JB_CLIP'], {
+      encoding: 'utf8',
+      env: { ...process.env, JB_CLIP: String(value) },
+    });
+    return true;
+  } catch (_) { return false; }
+}
+
+/** 从截图里取中心那块的颜色 —— 「图真画出来了」不能只看有没有 <img> 标签 */
+function centerColor(file) {
+  const { width, height, channels, data } = decodePng(file);
+  const cx = Math.floor(width / 2), cy = Math.floor(height / 2);
+  const i = (cy * width + cx) * channels;
+  return { px: [data[i], data[i + 1], data[i + 2]], w: width, h: height };
+}
+
+function nearColor(a, b, tol = 24) {
+  return a.length === 3 && b.length === 3 && a.every((v, i) => Math.abs(v - b[i]) <= tol);
+}
 
 /** ===== 主流程 ===== */
 
@@ -875,7 +988,154 @@ async function main() {
   darkJsOff.sess.close();
   await host.bridge('settings:set', { key: 'javaScriptEnabled', value: true });
 
+  // 19) 视频嗅探：网络层收集与页面层扫描是两条独立的路，各自都要有证据。
+  //     「清单里没有某条」单独看什么也证明不了 —— 可能是护栏挡的，也可能是请求压根没出门，
+  //     所以每一臂都先由靶页自己报出请求状态、由站点记账证明收到过。
+  const DL_DIR = path.join(sandbox, 'downloads');
+  await host.bridge('settings:set', { key: 'downloadPath', value: DL_DIR });
+
+  const novidTab = await openWebTab(host, { url: `http://127.0.0.1:${PORT}/novid?arm=nv1`, marker: 'arm=nv1' });
+  await sleep(1500);
+  const nvView = await host.bridge('sniff:list');
+  checkControl('清单跟着活动标签走：读到的 pageUrl 就是无视频那一页', /arm=nv1/.test(nvView.pageUrl || ''), nvView.pageUrl);
+  check('没有视频的页面嗅出 0 条（不是「凡是请求都算一条」）', nvView.items.length === 0, nvView.items.map((x) => x.url));
+
+  const sniffTab = await openWebTab(host, { url: `http://127.0.0.1:${PORT}/sniff?arm=sn1`, marker: 'arm=sn1' });
+  const snProbe = JSON.parse(await waitUntil(() => sniffTab.sess.evaluate('document.getElementById("snifprobe")?.textContent || ""'), 30000, '嗅探靶页探针'));
+  checkControl('靶页四个靶子都真打了：清单与分片都请求成功、blob 媒体元素建好、元数据读得出时长',
+    snProbe.m3u8 === 200 && snProbe.ts === 200 && /^blob:/.test(snProbe.blob) && snProbe.dur > 0, snProbe);
+  checkControl('站点确实收到过分片请求（它不在清单里才只能是被护栏挡的）', [...seen.sniff.keys()].includes('sn1:ts'), [...seen.sniff.keys()]);
+
+  const snView = await host.bridge('sniff:list');
+  const rowOf = (v, frag) => v.items.find((x) => x.url.includes(frag));
+  checkControl('嗅探清单落在嗅探靶页那一份上', /arm=sn1/.test(snView.pageUrl || ''), snView.pageUrl);
+  const netMp4 = rowOf(snView, 'clip.mp4');
+  const netM3u8 = rowOf(snView, 'master.m3u8');
+  check('网络层认下直链：MP4、可播、带上 content-length 的大小',
+    !!netMp4 && netMp4.viaNetwork === true && netMp4.format === 'MP4' && netMp4.playable === true && netMp4.bytes === MP4.length, netMp4);
+  check('网络层认下 HLS：标成清单而不是可播直链',
+    !!netM3u8 && netM3u8.format === 'HLS' && netM3u8.kind === 'hls' && netM3u8.playable === false, netM3u8);
+  check('.ts 分片没混进清单（分片带 video/mp2t 响应头，站点也真收到过）', !rowOf(snView, 'seg1.ts'), snView.items.map((x) => x.url));
+  check('blob: 的页面内对象不当成可取用地址收', snView.items.every((x) => !/^(blob|data):/i.test(x.url)), snView.items.map((x) => x.url));
+
+  // 清单只在内存里跟着标签走：切回另一条标签读到的必须是另一份
+  const sn1TabId = await host.evaluate('state.activeId');
+  await host.bridge('tabs:action', { cmd: 'activate', id: (await host.evaluate('state.tabs.find((t) => /arm=nv1/.test(t.url))?.id')) });
+  const nvAgain = await host.bridge('sniff:list');
+  check('切到另一条标签，清单换成它那一份（两个标签不共用一张表）',
+    /arm=nv1/.test(nvAgain.pageUrl || '') && nvAgain.items.length === 0, nvAgain.items.map((x) => x.url));
+  await host.bridge('tabs:action', { cmd: 'activate', id: sn1TabId });
+
+  const reView = await host.bridge('sniff:rescan');
+  const mp4 = rowOf(reView, 'clip.mp4');
+  check('页面层把「拿页面标题猜的」片名顶成了元素上的真片名',
+    mp4?.displayName === '靶片-sn1' && mp4?.nameIsPageGuess === false, { name: mp4?.displayName, guess: mp4?.nameIsPageGuess });
+  check('相对路径的封面补成绝对地址（不然清单里就是张裂图）',
+    mp4?.poster === `http://127.0.0.1:${PORT}/media/poster.png?arm=sn1`, mp4?.poster);
+  check('时长取到并按分:秒写出来', !!mp4?.durationSeconds && mp4.durationSeconds > 0 && /^\d+:\d{2}$/.test(mp4.durationLabel || ''),
+    { seconds: mp4?.durationSeconds, label: mp4?.durationLabel });
+  check('重新嗅探也没把分片放进来（资源计时那条路同样有护栏）',
+    !reView.items.some((x) => /seg1\.ts/.test(x.url)), reView.items.map((x) => x.url));
+
+  const badge = await waitUntil(async () => {
+    const b = await host.evaluate(`(() => { const x = document.getElementById('btn-sniff');
+      return { hidden: x.hidden, count: document.getElementById('sniff-count').textContent, title: x.title }; })()`);
+    return b.count === String(reView.items.length) ? b : null;
+  }, 10000, '顶栏角标跟上清单条数').catch(async () => host.evaluate(`(() => ({ hidden: document.getElementById('btn-sniff').hidden,
+    count: document.getElementById('sniff-count').textContent }))()`));
+  check('顶栏 🎬 在网页标签上出现，角标数字就是清单条数',
+    badge.hidden === false && badge.count === String(reView.items.length) && reView.items.length > 0, badge);
+
+  await host.evaluate(`openInternal('videos'); 'opened'`);
+  await waitUntil(() => host.evaluate('!!document.querySelector("#internal-page .page .list-item")'), 15000, '页面视频清单渲染');
+  const vids = await host.evaluate(`(() => { const rs = [...document.querySelectorAll('#internal-page .page .list-item')];
+    const box = (e) => { const r = e.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; };
+    return { n: rs.length, btns: rs.map((r) => [...r.querySelectorAll('button')].map((b) => b.textContent)),
+      foot: [...document.querySelectorAll('#internal-page .page p')].map((p) => p.textContent).join(' | '),
+      thumbs: rs.map((r) => { const t = r.querySelector('.sniff-thumb');
+        return t ? { img: t.tagName === 'IMG', nat: t.tagName === 'IMG' ? t.naturalWidth : 0, box: box(t) } : null; }) }; })()`);
+  const withPoster = vids.thumbs.find((t) => t && t.img);
+  const noPoster = vids.thumbs.find((t) => t && !t.img);
+  check('「页面视频」那一页每行都渲染出来（行数 = 清单条数）', vids.n === reView.items.length, { n: vids.n, items: reView.items.length });
+  check('Chromium 播不了的流给「系统播放器」，直链才给「播放」',
+    vids.btns.some((b) => b[0] === '播放') && vids.btns.some((b) => b[0] === '系统播放器'), vids.btns);
+  const posterReady = await waitUntil(() => host.evaluate(`(() => { const t = document.querySelector('#internal-page img.sniff-thumb');
+    return t && t.naturalWidth >= 32 ? t.naturalWidth : null; })()`), 15000, '封面图解码').catch(() => 0);
+  const posterShot = withPoster ? await host.screenshotClip(path.join(OUT, 'sniff-thumb-poster.png'), withPoster.box) : null;
+  const posterPx = posterShot ? centerColor(posterShot) : null;
+  check('清单行带上封面：截那块像素就是靶页给的颜色（不是张裂图，也不是块底色）',
+    posterReady >= 32 && !!posterPx && nearColor(posterPx.px, POSTER_RGB), { nat: posterReady, shot: posterPx });
+  const blankShot = noPoster ? await host.screenshotClip(path.join(OUT, 'sniff-thumb-blank.png'), noPoster.box) : null;
+  const blankPx = blankShot ? centerColor(blankShot) : null;
+  checkControl('同一列里没封面的那行不是这个颜色（取样通道分得开两张图，不是恒返品红）',
+    !!blankPx && !nearColor(blankPx.px, POSTER_RGB), { poster: posterPx && posterPx.px, blank: blankPx && blankPx.px });
+  check('底栏把来源交代清楚：条数与两条路各占几期', /共 \d+ 条/.test(vids.foot) && /网络层抓到 \d+ 条/.test(vids.foot), vids.foot);
+  await host.screenshot(path.join(OUT, 'chrome-videos.png'));
+
+  const MP4_URL = mp4.url;
+  const copyBad = await host.bridge('sniff:action', { cmd: 'copy', url: 'blob:http://127.0.0.1:1/abc', tabId: reView.tabId });
+  check('blob 地址点「复制」被挡下并说清为什么帮不上', copyBad.ok === false && /页面内对象地址/.test(copyBad.error), copyBad);
+  const crossBad = await host.bridge('sniff:action', { cmd: 'play', url: MP4_URL, tabId: privTabId });
+  check('拿着别一个空间的标签 id 来点「播放」会被拒（清单过期也不许绕开识别锁）',
+    crossBad.ok === false && /不属于当前空间/.test(crossBad.error), crossBad);
+
+  const clipWas = readClipboard();
+  const CANARY = `jb-clip-canary-${Date.now()}`;
+  checkControl('剪贴板这条取证通道自己可用（先写一条哨兵进去再读回）',
+    writeClipboard(CANARY) && readClipboard() === CANARY, { wrote: CANARY, read: readClipboard() });
+  const clicked = await waitUntil(() => host.evaluate(`(() => {
+    const row = [...document.querySelectorAll('#internal-page .page .list-item')].find((r) => r.textContent.includes('clip.mp4'));
+    if (!row) return null;
+    const btn = [...row.querySelectorAll('button')].find((b) => b.textContent === '复制链接');
+    if (!btn) return null;
+    btn.click(); return 'clicked'; })()`), 10000, '清单行上的「复制链接」点得动').catch(() => 'NOT-CLICKED');
+  const clipText = await waitUntil(() => (readClipboard() === MP4_URL ? MP4_URL : null), 10000, '系统剪贴板里换成那条 URL')
+    .catch(() => readClipboard());
+  check('点「复制链接」真的写进系统剪贴板（读回的是操作系统里那一份，地址带本轮随机端口）',
+    clicked === 'clicked' && clipText === MP4_URL, { clicked, clipText });
+  if (clipWas) writeClipboard(clipWas); else writeClipboard('');
+  const played = await host.bridge('sniff:action', { cmd: 'play', url: MP4_URL, tabId: reView.tabId });
+  const playTab = await waitUntil(() => host.evaluate(`state.tabs.find((t) => t.url.includes('clip.mp4')) || null`), 15000, '播放开出的标签').catch(() => null);
+  check('「播放」在同空间开出一条新标签放那条直链', played.ok === true && !!playTab && playTab.space === 'MAIN', { played, url: playTab?.url });
+  const dl = await host.bridge('sniff:action', { cmd: 'download', url: MP4_URL, tabId: reView.tabId });
+  const dlFile = path.join(DL_DIR, 'clip.mp4');
+  const dlOk = await waitUntil(() => (fs.existsSync(dlFile) && fs.readFileSync(dlFile).length === MP4.length ? true : null), 20000, '下载文件落到指定目录').catch(() => false);
+  const dlList = await host.bridge('downloads:list');
+  check('「下载」落到设置里指定的目录，字节数与站点发出的一致',
+    dl.ok === true && dlOk === true && fs.readFileSync(dlFile).equals(MP4), { dl, dlFile, size: fs.existsSync(dlFile) ? fs.statSync(dlFile).size : 0 });
+  check('下载记进了「下载内容」那一页（URL 对得上）', dlList.some((r) => /clip\.mp4/.test(r.url || '')), dlList.slice(0, 2));
+
+  // 开关双臂：关掉既作废已有清单，也不再收新的；拨回来同一套靶页又能嗅到
+  await host.bridge('settings:set', { key: 'mediaSniffing', value: false });
+  const offView = await host.bridge('sniff:list');
+  const offBadge = await waitUntil(() => host.evaluate(`document.getElementById('sniff-count').textContent === '' ? 'EMPTY' : null`),
+    10000, '角标归零').catch(() => host.evaluate('document.getElementById("sniff-count").textContent'));
+  check('关掉「页面视频嗅探」：已嗅到的立刻作废、顶栏角标归零', offView.items.length === 0 && offBadge === 'EMPTY', { items: offView.items.length, offBadge });
+  const sn2 = await openWebTab(host, { url: `http://127.0.0.1:${PORT}/sniff?arm=sn2`, marker: 'arm=sn2' });
+  const sn2Probe = JSON.parse(await waitUntil(() => sn2.sess.evaluate('document.getElementById("snifprobe")?.textContent || ""'), 30000, '第二臂探针'));
+  checkControl('第二臂也打中了靶子（关掉开关期间请求照样出门，只是不许被收下）',
+    sn2Probe.m3u8 === 200 && sn2Probe.ts === 200, sn2Probe);
+  const off2 = await host.bridge('sniff:list');
+  check('开关关掉后同一套页面一条都不收', /arm=sn2/.test(off2.pageUrl || '') && off2.items.length === 0, off2.items.map((x) => x.url));
+  await host.bridge('settings:set', { key: 'mediaSniffing', value: true });
+  const sn3 = await openWebTab(host, { url: `http://127.0.0.1:${PORT}/sniff?arm=sn3`, marker: 'arm=sn3' });
+  const on3 = await waitUntil(async () => {
+    const v = await host.bridge('sniff:list');
+    return v.items.some((x) => /clip\.mp4/.test(x.url)) ? v : null;
+  }, 20000, '拨回来后又能嗅到').catch(() => host.bridge('sniff:list'));
+  check('重新打开开关：新建的标签立刻恢复收集（开关不是只关不开）',
+    /arm=sn3/.test(on3.pageUrl || '') && on3.items.some((x) => /master\.m3u8/.test(x.url)) && !on3.items.some((x) => /seg1\.ts/.test(x.url)),
+    on3.items.map((x) => x.url));
+
+  await host.evaluate(`openInternal('settings'); 'opened'`);
+  await waitUntil(() => host.evaluate('!!document.querySelector("#download-dir-row")'), 15000, '设置页的下载目录行');
+  const dirRow = await host.evaluate(`(() => { const r = document.querySelector('#download-dir-row');
+    return { text: r.textContent, hasReset: !!r.querySelector('#btn-download-dir-reset') }; })()`);
+  check('设置页把当前下载目录写在脸上，指过之后就给出「恢复默认」的退路',
+    dirRow.text.includes(DL_DIR) && dirRow.hasReset === true, dirRow.text.slice(0, 160));
   await host.screenshot(path.join(OUT, 'chrome-settings.png'));
+
+  novidTab.sess.close(); sniffTab.sess.close(); sn2.sess.close(); sn3.sess.close();
   const phase1Errors = rendererErrors(logPath);
   check('chrome UI 无渲染层报错', phase1Errors.length === 0, phase1Errors.slice(0, 3));
   host.close();

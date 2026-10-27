@@ -29,7 +29,7 @@ class DownloadManager {
       }
       item.setSavePath(savePath);
     } else {
-      item.setSavePath(uniquePath(path.join(defaultDownloadDir(), item.getFilename())));
+      item.setSavePath(uniquePath(path.join(defaultDownloadDir(d), item.getFilename())));
     }
     this.track(item);
   }
@@ -70,8 +70,12 @@ class DownloadManager {
     this.historyStore.saveSoon();
   }
 
-  list() {
-    const live = [...this.items.values()].map((x) => x.rec);
+  /** 当前实际落盘的目录（设置页与目录选择框都读它） */
+  currentDir() {
+    return defaultDownloadDir(this.store.settings.data);
+  }
+
+  list() {    const live = [...this.items.values()].map((x) => x.rec);
     const liveIds = new Set(live.map((r) => r.id));
     const past = this.historyStore.data.items.filter((r) => !liveIds.has(r.id));
     return [...live, ...past].slice(0, 100);
@@ -112,8 +116,17 @@ class DownloadManager {
   }
 }
 
-/** 应用下载目录（同名自动加序号） */
-function defaultDownloadDir() {
+/** 应用下载目录：设置里指过就用它，否则退回系统「下载」；同名自动加序号 */
+function defaultDownloadDir(settings = {}) {
+  const custom = String(settings.downloadPath || '').trim();
+  if (custom) {
+    try {
+      fs.mkdirSync(custom, { recursive: true });
+      return custom;
+    } catch (e) {
+      console.warn(`[downloads] 下载目录「${custom}」用不了，退回系统目录：${e.message}`);
+    }
+  }
   const dir = path.join(require('os').homedir(), 'Downloads');
   return fs.existsSync(dir) ? dir : require('os').homedir();
 }

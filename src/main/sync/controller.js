@@ -16,13 +16,15 @@ const { SyncServer } = require('./server');
 const client = require('./client');
 const { Discovery } = require('./discovery');
 const { buildSnapshot, applySnapshot } = require('./snapshot');
+const { SPACE_MAIN } = require('../store');
 
 const DEFAULT_PORT = 8765;
 
 class SyncController {
-  constructor({ store, deviceId, mainWindow }) {
+  constructor({ store, deviceId, mainWindow, secureStore = null }) {
     this.store = store;
     this.deviceId = deviceId;
+    this.secureStore = secureStore;
     this.mainWindow = mainWindow || null;
     this.discovery = new Discovery({
       log: (m) => console.log('[discovery]', m),
@@ -187,7 +189,13 @@ class SyncController {
 
   /** 远端快照 → LWW 合并入本地（push 被动接收 / pull 主动拉取共用） */
   applyRemote(snapshot) {
-    return applySnapshot(this.store, snapshot, { passphrase: this.vault.passphrase });
+    const stats = applySnapshot(this.store, snapshot, { passphrase: this.vault.passphrase });
+    // 密码库不在 JsonStore 的落盘链路里（SecureStore 单独加密写），同步来的条目必须当场落盘，
+    // 否则界面显示「密码 +N」而重启就没了。
+    if (stats.passwords && this.secureStore) {
+      this.secureStore.save(this.store.listPasswords(SPACE_MAIN), SPACE_MAIN);
+    }
+    return stats;
   }
 
   async dispose() {

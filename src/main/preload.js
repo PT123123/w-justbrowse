@@ -12,7 +12,7 @@ contextBridge.exposeInMainWorld('jb', {
       'chrome:layout', 'win:minimize', 'win:maximize',
       'tabs:action', 'tabs:get',
       'space:get', 'space:switch', 'space:lockStatus', 'space:setPin', 'space:removePin', 'space:setHello',
-      'bookmarks:list', 'bookmarks:add', 'bookmarks:remove', 'bookmarks:isBookmarked',
+      'bookmarks:list', 'bookmarks:add', 'bookmarks:remove',
       'history:list', 'history:remove', 'history:clear',
       'passwords:list', 'passwords:add', 'passwords:remove', 'passwords:reveal', 'passwords:fill',
       'scripts:list', 'scripts:source', 'scripts:importFile', 'scripts:importSource', 'scripts:toggle', 'scripts:remove',
@@ -21,14 +21,15 @@ contextBridge.exposeInMainWorld('jb', {
       'sync:getState', 'sync:startServer', 'sync:stopServer', 'sync:startDiscovery', 'sync:stopDiscovery',
       'sync:connect', 'sync:selectPeer', 'sync:pull', 'sync:push', 'sync:setVault', 'sync:generatePassphrase',
       'adblock:stats', 'adblock:fetchEasyList', 'adblock:removeEasyList',
-      'downloads:list', 'downloads:open', 'downloads:show', 'downloads:cancel', 'downloads:clearFinished',
+      'sniff:list', 'sniff:rescan', 'sniff:action',
+      'downloads:list', 'downloads:open', 'downloads:show', 'downloads:cancel', 'downloads:clearFinished', 'downloads:chooseDir',
       'find:start', 'find:stop',
     ];
     if (!allowed.includes(channel)) return Promise.reject(new Error('channel not allowed: ' + channel));
     return ipcRenderer.invoke(channel, payload);
   },
   on: (channel, cb) => {
-    const allowed = ['tabs:state', 'sync:state', 'theme:changed', 'downloads:state', 'chrome:fullscreen', 'chrome:command', 'find:result'];
+    const allowed = ['tabs:state', 'sync:state', 'theme:changed', 'downloads:state', 'sniff:state', 'chrome:fullscreen', 'chrome:command', 'find:result'];
     if (!allowed.includes(channel)) return;
     ipcRenderer.on(channel, (_, payload) => cb(payload));
   },

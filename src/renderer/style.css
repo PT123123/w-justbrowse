@@ -129,6 +129,16 @@ input, select, textarea { font-family: inherit; color: var(--text); }
 
 #btn-newtab { -webkit-app-region: no-drag; }
 
+/* 嗅探入口：数字角标（有货才亮） */
+#btn-sniff { position: relative; }
+#btn-sniff .sniff-count {
+  position: absolute; right: -3px; bottom: -2px;
+  min-width: 15px; height: 15px; padding: 0 3px;
+  border-radius: 8px; background: var(--primary); color: #fff;
+  font-size: 10px; line-height: 15px; text-align: center;
+}
+.sniff-thumb { width: 96px; height: 54px; object-fit: cover; background: var(--surface-2); flex-shrink: 0; border-radius: 4px; }
+
 #win-controls { display: flex; -webkit-app-region: no-drag; margin-left: 4px; }
 .wc-btn { width: 44px; height: 36px; font-size: 12px; color: var(--text-2); }
 .wc-btn:hover { background: var(--tab-hover); }

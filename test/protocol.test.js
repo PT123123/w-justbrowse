@@ -753,6 +753,34 @@ console.log('\n[4] 同步 HTTP 端点全链路');
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  console.log('\n[9] 视频嗅探：分类护栏与展示名');
+  const { classify, displayName, durationLabel } = require('../src/main/media/sniffer');
+
+  await acheck('清单类（m3u8/mpd）标成不可播，直链按后缀判 Chromium 能不能原生放', () => {
+    assert.deepEqual(classify('https://x/a.m3u8', 'xmlhttprequest', ''), { format: 'HLS', kind: 'hls', playable: false });
+    assert.deepEqual(classify('https://x/a.mpd', 'other', ''), { format: 'DASH', kind: 'dash', playable: false });
+    assert.equal(classify('https://x/a.mp4', 'media', '').playable, true);
+    assert.equal(classify('https://x/a.mkv', 'media', '').playable, false);
+  });
+
+  await acheck('HLS 分片不进清单：带 video/mp2t 响应头也不能绕过护栏', () => {
+    // resourceType 用 Electron webRequest 实际给的那几个字面值（小写）
+    assert.equal(classify('https://x/seg1.ts', 'xmlhttprequest', 'video/mp2t'), null);
+    assert.equal(classify('https://x/seg1.ts', 'media', 'video/mp2t').format, 'TS', '页面真当媒体元素放的 .ts 该留');
+    // [control] 护栏认的是「分片」这件事，不是后缀：路径里没有 .ts 也照样按 mp2t 挡住
+    assert.equal(classify('https://x/stream', 'other', 'video/mp2t'), null);
+    assert.equal(classify('https://x/clip', 'other', 'video/mp4').format, 'MP4', '[control] 真直链不该被护栏一起挡掉');
+  });
+
+  await acheck('时长与片名：不足一分钟也写成 0:SS，片名缺了才退回文件名', () => {
+    assert.equal(durationLabel(2), '0:02');
+    assert.equal(durationLabel(75), '1:15');
+    assert.equal(durationLabel(3725), '1:02:05');
+    assert.equal(durationLabel(0), null);
+    assert.equal(displayName({ name: '片名', url: 'https://x/a.mp4' }), '片名');
+    assert.equal(displayName({ name: '', url: 'https://x/%E8%8A%B1%E5%AD%97.mp4?v=1' }), '花字.mp4');
+  });
+
   console.log(`\n测试结束：${passed} 项通过，exitCode=${process.exitCode || 0}`);
   // 不强杀进程：等 keep-alive 连接自然关闭，避免 Windows 下 libuv 退出断言
   process.exitCode = process.exitCode || 0;

@@ -9,6 +9,7 @@
  *   油猴脚本、广告过滤、UA、DNT、全局设置两个空间共用。切换不销毁标签，只换显示。
  * - Session：persist:main 主空间 / persist:private 独立空间（都是持久的）/ jb-incognito 无痕（不落历史、不写盘）
  * - 广告拦截 / 图片开关 / DNT / UA 去 Electron 特征 / 强制深色都在 session 与标签层统一处理
+ * - 视频嗅探（media/sniffer.js）：网络层挂在本文件的 onHeadersReceived，页面层由 sniffer 自己跑脚本
  */
 
 const path = require('path');
@@ -28,13 +29,14 @@ let nextTabId = 1;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class TabManager extends EventEmitter {
-  constructor({ win, store, adblock, userscripts, dark, saveTabsFile }) {
+  constructor({ win, store, adblock, userscripts, dark, media, saveTabsFile }) {
     super();
     this.win = win;
     this.store = store;
     this.adblock = adblock;
     this.userscripts = userscripts;
     this.dark = dark;
+    this.media = media;
     this.tabsFile = saveTabsFile;
     /** tabs: 有序数组 { id, url, title, favicon, loading, incognito, space, view|null, muted } */
     this.tabs = [];
@@ -76,6 +78,15 @@ class TabManager extends EventEmitter {
       const headers = details.requestHeaders;
       if (this.store.settings.data.doNotTrack) headers.DNT = '1';
       callback({ requestHeaders: headers });
+    });
+
+    // 视频嗅探（网络层）：只看响应，被广告规则拦掉的不会进清单
+    sess.webRequest.onHeadersReceived({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
+      if (this.media?.enabled) {
+        const tab = this.tabForWebContents(details.webContentsId);
+        if (tab) this.media.observeResponse(details, tab);
+      }
+      callback({});
     });
 
     // 权限：默认拒绝（定位/通知等），全屏由 HTML5 API 自理
@@ -180,12 +191,16 @@ class TabManager extends EventEmitter {
       this.dark.evaluate(wc, true);
       this.persistTabs();
       this.notify();
+      // 页面停下后扫一次 DOM：MSE 播放器（B 站那类）的清单要等首帧请求才出现在网络上，
+      // 所以这一次可能只拿到一部分，剩下的由 onHeadersReceived 补
+      if (this.media?.enabled) this.media.scan(tab).then(() => this.media.pushActive(tab)).catch(() => {});
     });
     wc.on('did-navigate', (_, url) => {
       tab.url = url;
       if (!tab.incognito && /^https?:/i.test(url)) {
         this.store.recordVisit(url, wc.getTitle?.() || url, tab.favicon, tab.space);
       }
+      this.media?.reset(tab, url);
       this.notify();
     });
     wc.on('did-navigate-in-page', (_, url, isMainFrame) => {
@@ -242,12 +257,14 @@ class TabManager extends EventEmitter {
   }
 
   showErrorPage(tab, url, code, desc) {
+    const wc = this.tabWebContents(tab.id);
+    if (!wc) return; // 视图正在销毁时进程死了就别再往它身上推页面
     const html = `<!doctype html><meta charset="utf-8"><body><div><div class="i">🌐</div><h2>无法访问此页面</h2><p class="u">${escapeHtml(url)}</p><p class="e">错误码 ${code}：${escapeHtml(desc || '')}</p><p><a href="${escapeHtml(url)}">重新加载</a></p></div><style>`
       + 'body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#f6f7f9;color:#1f2329;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}'
       + 'div{text-align:center;max-width:440px}.i{font-size:52px}h2{margin:8px 0}.u{color:#646a73;word-break:break-all}.e{color:#98a1b3;font-size:13px}'
       + 'a{color:#3370ff;text-decoration:none;font-size:15px}'
       + '@media (prefers-color-scheme:dark){body{background:#1b1d21;color:#e8eaed}.u{color:#a6adb8}a{color:#5c8dff}}</style></body>';
-    tab.view?.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html)).catch(() => {});
+    wc.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html)).catch(() => {});
   }
 
   /** 当前空间可见的标签（无痕标签跟着它所属的空间显示） */
@@ -259,6 +276,7 @@ class TabManager extends EventEmitter {
     const idx = this.tabs.findIndex((t) => t.id === id);
     if (idx < 0) return;
     const tab = this.tabs[idx];
+    this.media?.dropTab(id);
     if (tab.view) {
       tab.view.webContents.close();
       this.win.contentView.removeChildView(tab.view);
@@ -290,6 +308,7 @@ class TabManager extends EventEmitter {
       this.layoutOne(tab);
       tab.view.webContents.focus();
     }
+    this.media?.pushActive(tab);
     this.persistTabs();
     this.notify();
   }
@@ -337,17 +356,18 @@ class TabManager extends EventEmitter {
       // 无 scheme：视为 URL 或搜索词
       target = looksLikeUrl(target) ? 'https://' + target : this.searchUrl(target);
     }
-    tab.url = target;
     if (target.startsWith(INTERNAL_PREFIX)) {
       // 切到内部页：隐藏 web 视图
       if (tab.view) this.win.contentView.removeChildView(tab.view);
       tab.view?.webContents?.stop();
       tab.title = internalTitle(target);
       tab.favicon = null;
+      tab.url = target;
       this.notify();
       return;
     }
     if (/^https?:/i.test(target) || target.startsWith('file:')) {
+      tab.url = target;
       this.ensureView(tab);
       if (tab.view) {
         this.win.contentView.addChildView(tab.view);
@@ -356,7 +376,16 @@ class TabManager extends EventEmitter {
         tab.view.webContents.focus();
       }
       this.notify();
+      return;
     }
+    // 其余 scheme（mailto:/tel:/magnet:…）交给系统，不把标签地址改成浏览器根本不会加载的东西；
+    // javascript:/blob:/data: 直接丢掉 —— 递给 ShellExecute 等于把页面里的话当命令执行
+    if (/^(mailto|tel|sms|callto|ftp|magnet|geo|irc|ircs|skype|whatsapp):/i.test(target)) {
+      require('electron').shell.openExternal(target).catch(() => {});
+    } else {
+      console.warn('[tabs] 不认识的地址，已忽略:', target.slice(0, 120));
+    }
+    this.notify();
   }
 
   searchUrl(query) {
@@ -430,7 +459,19 @@ class TabManager extends EventEmitter {
   }
 
   tabWebContents(id) {
-    return this.tabs.find((t) => t.id === id)?.view?.webContents || null;
+    const wc = this.tabs.find((t) => t.id === id)?.view?.webContents || null;
+    return wc && !wc.isDestroyed() ? wc : null;
+  }
+
+  /** 关标签与退出时视图正在销毁，读导航历史要挡住「对象已销毁」，否则主进程在事件回调里抛异常 */
+  canNavigate(tab, dir) {
+    const wc = tab.view?.webContents;
+    if (!wc || wc.isDestroyed()) return false;
+    try {
+      return dir === 'back' ? wc.navigationHistory.canGoBack() : wc.navigationHistory.canGoForward();
+    } catch (_) {
+      return false;
+    }
   }
 
   /** 由 webContents 的 id 反查标签（GM 桥用它确定调用方属于哪个空间 / 是否无痕） */
@@ -487,6 +528,14 @@ class TabManager extends EventEmitter {
       add('复制图片地址', () => require('electron').clipboard.writeText(params.srcURL));
       menu.append(new MenuItem({ type: 'separator' }));
     }
+    if (params.srcURL && (params.mediaType === 'video' || params.mediaType === 'audio')) {
+      // blob: 是页面内播放器的临时对象，复制出去也播不了，所以这里只给能拿到手的地址
+      if (/^https?:/i.test(params.srcURL)) {
+        add('复制视频地址', () => require('electron').clipboard.writeText(params.srcURL));
+        add('下载视频', () => this.downloadFromTab(tab, params.srcURL));
+        menu.append(new MenuItem({ type: 'separator' }));
+      }
+    }
     if (params.isEditable && params.misspelledWord === '' && params.inputFieldType !== 'none') {
       // 密码填充：本站点已存密码时提供入口
       const host = safeHost(tab.url);
@@ -504,15 +553,30 @@ class TabManager extends EventEmitter {
       add('在新标签页搜索', () => this.createTab({ url: this.searchUrl(params.selectionText), incognito: tab.incognito, space: tab.space }));
       menu.append(new MenuItem({ type: 'separator' }));
     }
-    add('后退', () => this.goBack(tab.id), tab.view?.webContents.navigationHistory.canGoBack());
-    add('前进', () => this.goForward(tab.id), tab.view?.webContents.navigationHistory.canGoForward());
+    add('后退', () => this.goBack(tab.id), this.canNavigate(tab, 'back'));
+    add('前进', () => this.goForward(tab.id), this.canNavigate(tab, 'forward'));
     add('重新加载', () => this.reload(tab.id));
     menu.append(new MenuItem({ type: 'separator' }));
-    const wc = tab.view?.webContents;
+    const wc = this.tabWebContents(tab.id);
     if (wc && !wc.debugger.isAttached()) {
       add('检查元素', () => wc.inspectElement(params.x, params.y));
     }
     menu.popup({ window: this.win });
+  }
+
+  /**
+   * 用发起标签自己的会话下载（带上 Cookie 与 Referer，鉴权流的视频才拿得到）。
+   * 视图不在了就返回 false —— 宁可不下载，也不要用另一个空间的会话去下（会串身份）。
+   */
+  downloadFromTab(tab, url) {
+    const wc = this.tabWebContents(tab?.id);
+    if (!wc || !/^https?:/i.test(String(url))) return false;
+    try {
+      wc.downloadURL(String(url));
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /** ===== 设置应用 / 布局 ===== */
@@ -563,8 +627,8 @@ class TabManager extends EventEmitter {
         space: t.space,
         muted: !!t.muted,
         audible: !!t.audible,
-        canBack: !!t.view?.webContents.navigationHistory.canGoBack(),
-        canForward: !!t.view?.webContents.navigationHistory.canGoForward(),
+        canBack: this.canNavigate(t, 'back'),
+        canForward: this.canNavigate(t, 'forward'),
       })),
     };
     this.emit('state', state);
@@ -603,6 +667,7 @@ class TabManager extends EventEmitter {
 
   destroy() {
     for (const t of this.tabs) {
+      this.media?.dropTab(t.id);
       try { t.view?.webContents.close(); } catch (_) { /* noop */ }
     }
     this.tabs = [];
@@ -624,7 +689,7 @@ function internalTitle(url) {
   const titles = {
     home: '主页', history: '历史记录', bookmarks: '书签', passwords: '密码管理',
     scripts: '脚本管理', sync: '局域网同步', settings: '设置', downloads: '下载管理', about: '关于',
-    import: '从其他浏览器导入',
+    import: '从其他浏览器导入', videos: '页面视频',
   };
   return titles[name] || name;
 }

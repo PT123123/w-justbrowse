@@ -13,7 +13,7 @@ const { SPACE_LABELS, SPACE_PRIVATE, normalizeSpace } = require('./store');
 const vault = require('./sync/vault');
 
 function registerIpc(ctx) {
-  const { win, store, tabManager, sync, adblock, downloads, userscripts, secureStore, dark, spaceLock } = ctx;
+  const { win, store, tabManager, sync, adblock, downloads, userscripts, secureStore, dark, spaceLock, media } = ctx;
 
   const active = () => tabManager.active;
   const activeWeb = () => (active()?.view ? active().view.webContents : null);
@@ -135,7 +135,6 @@ function registerIpc(ctx) {
     }
     return null;
   });
-  ipcMain.handle('bookmarks:isBookmarked', (_, url) => store.isBookmarked(url, space()));
 
   /** ===== 历史 ===== */
 
@@ -267,14 +266,17 @@ function registerIpc(ctx) {
 
   ipcMain.handle('settings:get', () => ({
     ...store.settings.data,
+    downloadDir: downloads.currentDir(),
     shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
   }));
   ipcMain.handle('settings:set', (_, { key, value }) => {
     const allowed = [
       'themeMode', 'darkThemeVariant', 'forceDarkPages', 'searchEngine', 'adBlockingEnabled',
       'javaScriptEnabled', 'loadImages', 'doNotTrack', 'textZoom', 'askDownloadLocation',
+      'mediaSniffing', 'downloadPath',
     ];
     if (!allowed.includes(key)) return null;
+    if (key === 'downloadPath' && typeof value !== 'string') return null;
     store.settings.update((d) => { d[key] = value; });
 
     if (key === 'themeMode') {
@@ -286,6 +288,11 @@ function registerIpc(ctx) {
     if (key === 'javaScriptEnabled') {
       // 关：给每个标签挂 CDP；开：detach，覆盖立即失效
       tabManager.applyJsSettingEverywhere();
+    }
+    if (key === 'mediaSniffing') {
+      // 关掉就把已经嗅到的清单清空，顶栏徽标跟着归零
+      if (value === false) media.clearAll();
+      win.webContents.send('sniff:state', sniffView());
     }
     if (key === 'forceDarkPages' || key === 'themeMode') {
       // 网页侧深色重算（关就撤样式，开就重新判定）
@@ -318,6 +325,48 @@ function registerIpc(ctx) {
   ipcMain.handle('sync:setVault', (_, { include, passphrase }) => { sync.configureVault(include, passphrase); return null; });
   ipcMain.handle('sync:generatePassphrase', () => vault.generatePassphrase());
 
+  /** ===== 视频嗅探 ===== */
+
+  /** 嗅探页与顶栏徽标都读这一份：只给当前活动标签的清单 */
+  const sniffView = () => {
+    const tab = active();
+    if (!tab) return { items: [], pageUrl: '', pageTitle: '', tabId: null };
+    return { ...media.list(tab.id), tabId: tab.id };
+  };
+  ipcMain.handle('sniff:list', () => sniffView());
+  ipcMain.handle('sniff:rescan', async () => {
+    const tab = active();
+    if (tab) await media.scan(tab);
+    return sniffView();
+  });
+  ipcMain.handle('sniff:action', (_, { cmd, url, tabId } = {}) => {
+    const tab = tabManager.tabs.find((t) => t.id === tabId) || active();
+    const target = String(url || '');
+    // 清单是按标签存的，渲染层手里的 tabId 可能已经过期（用户在这期间切了空间）：
+    // 跨空间的一律不办，否则等于绕着识别锁给独立空间的标签派生新标签
+    if (tab && tab.space !== space()) return { ok: false, error: '这条标签不属于当前空间，先切回它所在的空间再用' };
+    if (!/^https?:/i.test(target)) return { ok: false, error: '这个地址不是可取用的链接（页面内对象地址），复制/下载帮不上' };
+    switch (cmd) {
+      case 'play':
+        if (!tab) return { ok: false, error: '原标签已关闭' };
+        return { ok: !!tabManager.createTab({ url: target, space: tab.space, incognito: tab.incognito }) };
+      case 'download': {
+        const started = tabManager.downloadFromTab(tab, target);
+        return started
+          ? { ok: true }
+          : { ok: false, error: '原标签已关闭，没法带着它的身份下载；可以先「播放」再在页面里保存' };
+      }
+      case 'copy':
+        clipboard.writeText(target);
+        return { ok: true };
+      case 'external':
+        shell.openExternal(target).catch(() => {});
+        return { ok: true };
+      default:
+        return { ok: false, error: '不认识的命令' };
+    }
+  });
+
   /** ===== 广告过滤 ===== */
 
   ipcMain.handle('adblock:stats', () => adblock.stats());
@@ -331,6 +380,15 @@ function registerIpc(ctx) {
   ipcMain.handle('downloads:show', (_, id) => downloads.showInFolder(id));
   ipcMain.handle('downloads:cancel', (_, id) => downloads.cancel(id));
   ipcMain.handle('downloads:clearFinished', () => downloads.clearFinished());
+  /** 挑下载目录：系统目录框在 Windows 上不好使，用户要能明确指一个地方 */
+  ipcMain.handle('downloads:chooseDir', async () => {
+    const r = await dialog.showOpenDialog(win, {
+      title: '选择下载目录',
+      defaultPath: downloads.currentDir(),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    return r.canceled ? null : r.filePaths[0];
+  });
 
   /** ===== 页内查找 ===== */
 

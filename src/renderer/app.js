@@ -43,8 +43,11 @@ const state = {
   appInfo: null,
   history: [],
   bookmarks: [],
+  passwords: [],
+  scripts: [],
   sync: null,
   downloads: [],
+  sniff: { items: [], pageUrl: '', pageTitle: '', tabId: null },
   fullscreen: false,
   dropdownOpen: false,
   findOpen: false,
@@ -303,13 +306,28 @@ function renderToolbar() {
   $('#btn-star').textContent = starred ? '★' : '☆';
   $('#btn-star').disabled = !t || !/^https?:/i.test(t.url || '');
   $('#addr-icon').textContent = isInternalPage ? '🏠' : (/^https:/i.test(t?.url || '') ? '🔒' : '⚠️');
+  updateSniffEntry(t, isInternalPage);
 }
+
+/** ===== 视频嗅探入口 ===== */
+
+function updateSniffEntry(t, isInternalPage) {
+  const btn = $('#btn-sniff');
+  const onPanel = activePage === 'videos';
+  // 只在网页标签上出现；面板开着时（此时标签地址已切成 jb://videos）也要留着
+  btn.hidden = !(onPanel || (t && /^https?:/i.test(t.url)));
+  const n = state.sniff.items.length;
+  btn.title = n ? `嗅到 ${n} 个视频，点开清单` : (isInternalPage ? '嗅探页面视频（先打开一个网页）' : '嗅探页面视频');
+  $('#sniff-count').textContent = n ? (n > 99 ? '99+' : String(n)) : '';
+}
+
+$('#btn-sniff').onclick = () => openInternal('videos');
 
 function displayUrl(t) {
   if (!t) return '';
   if (isInternal(t)) {
     const name = t.url.slice(INTERNAL_PREFIX.length).split('/')[0];
-    return { home: '', history: 'justbrowse://历史', bookmarks: 'justbrowse://书签', passwords: 'justbrowse://密码', scripts: 'justbrowse://脚本', sync: 'justbrowse://同步', settings: 'justbrowse://设置', downloads: 'justbrowse://下载', about: 'justbrowse://关于' }[name] ?? t.url;
+    return { home: '', history: 'justbrowse://历史', bookmarks: 'justbrowse://书签', passwords: 'justbrowse://密码', scripts: 'justbrowse://脚本', sync: 'justbrowse://同步', settings: 'justbrowse://设置', downloads: 'justbrowse://下载', about: 'justbrowse://关于', import: 'justbrowse://导入数据', videos: 'justbrowse://页面视频' }[name] ?? t.url;
   }
   return t.url === 'about:blank' ? '' : t.url;
 }
@@ -531,7 +549,7 @@ function renderInternalPage(url) {
     home: renderHome, history: renderHistoryPage, bookmarks: renderBookmarksPage,
     passwords: renderPasswordsPage, scripts: renderScriptsPage, sync: renderSyncPage,
     settings: renderSettingsPage, downloads: renderDownloadsPage, about: renderAboutPage,
-    import: renderImportPage,
+    import: renderImportPage, videos: renderVideosPage,
   }[name] || renderHome)(page);
 }
 
@@ -969,6 +987,7 @@ function renderSyncPage(page) {
     if (s.phase === 'ServerRunning' || s.serverRunning) {
       statusCard.appendChild(el('p', 'status-line', '在手机 JustBrowse → 局域网同步 → 搜索设备，找到本机后输入下面的配对码：'));
       statusCard.appendChild(el('div', 'sync-code', esc(s.pairingCode || '')));
+      statusCard.appendChild(el('p', 'status-line', '要说清楚的边界：配对码只挡「配对」这一步，/snapshot 与 /push 这两个端点在这套协议里不带鉴权（Android 端同样如此）。所以服务开着的时候，同网段的设备不输配对码也拉得走这份主空间快照，也推得进数据 —— 用完请点下面的「停止服务」，别让它一直开着。'));
     }
 
     // 密码 vault
@@ -1140,6 +1159,7 @@ function renderSettingsPage(page) {
   };
   mk('主题模式', 'themeMode', [['SYSTEM', '跟随系统'], ['LIGHT', '浅色'], ['DARK', '深色']]);
   mk('深色变体', 'darkThemeVariant', [['DEFAULT', '默认'], ['AMOLED', '纯黑（OLED）']]);
+  themeCard.appendChild(el('div', 'muted', '「纯黑（OLED）」只把浏览器界面（工具栏、内部页）压成纯黑；网页那一侧是拿站点自己的白底去反相的，底色由站点决定，不跟着变纯黑。'));
   mkSwitch(themeCard, '网页强制深色', 'forceDarkPages',
     '浅色主题时不生效。切主题或改这里的开关，已打开的网页会立刻重新判定（站点自带深色配色、或页面背景本来就是黑的，会放过它）；唯一例外：关了 JavaScript 的标签只能当场撤掉反相，要加回来得重新加载那个页面');
   page.appendChild(themeCard);
@@ -1179,6 +1199,7 @@ function renderSettingsPage(page) {
   mkSwitch(browseCard, '启用 JavaScript', 'javaScriptEnabled', '关掉后所有标签页都不执行网页脚本；油猴脚本、广告过滤、已注入的深色反相照旧，但该标签打不开开发者工具，密码自动填充与「站点本来就暗」的智能判定用不了');
   mkSwitch(browseCard, '载入图片', 'loadImages', '关掉后网页不再请求图片（实测：请求在出门前就被拦掉，站点侧收不到）；已经加载出来的那张不受影响，重新加载页面才生效');
   mkSwitch(browseCard, 'Do Not Track', 'doNotTrack', '向网站发送「请勿追踪」请求头');
+  mkSwitch(browseCard, '页面视频嗅探', 'mediaSniffing', '在每条网络响应上认视频地址（m3u8 / mpd / mp4 / webm …），并扫页面里的 video 标签拿片名、封面、时长。清单只在内存里，跟着标签走、换页就清，不落盘；关掉后顶栏 🎬 不再计数，已收集的一律作废。');
   page.appendChild(browseCard);
 
   // 广告过滤
@@ -1190,6 +1211,34 @@ function renderSettingsPage(page) {
   const dlCard = el('div', 'card');
   dlCard.innerHTML = '<h2 style="margin-top:0">下载</h2>';
   mkSwitch(dlCard, '每次下载前询问保存位置', 'askDownloadLocation');
+  const dirRow = el('div', 'row');
+  dirRow.id = 'download-dir-row';
+  dirRow.style.margin = '8px 0';
+  dlCard.appendChild(dirRow);
+  const renderDirRow = async () => {
+    const cur = await jbi.invoke('settings:get', {});
+    state.settings = { ...(state.settings || {}), ...cur };
+    dirRow.textContent = '';
+    const left = el('div', 'grow');
+    left.appendChild(el('div', '', '下载目录'));
+    const shown = cur.downloadPath ? `指定：${cur.downloadPath}` : `系统默认：${cur.downloadDir}`;
+    left.appendChild(el('div', 'muted', `${shown}（「询问保存位置」开着时以你每次选的为准）`));
+    dirRow.appendChild(left);
+    const pick = el('button', 'btn ghost', cur.downloadPath ? '更改…' : '选择…');
+    pick.id = 'btn-download-dir';
+    pick.onclick = async () => {
+      const dir = await jbi.invoke('downloads:chooseDir', {});
+      if (dir) { await setSetting('downloadPath', dir); await renderDirRow(); toast(`下载目录已设为 ${dir}`); }
+    };
+    dirRow.appendChild(pick);
+    if (cur.downloadPath) {
+      const reset = el('button', 'btn ghost', '恢复默认');
+      reset.id = 'btn-download-dir-reset';
+      reset.onclick = async () => { await setSetting('downloadPath', ''); await renderDirRow(); };
+      dirRow.appendChild(reset);
+    }
+  };
+  renderDirRow();
   page.appendChild(dlCard);
 
   // 数据
@@ -1473,6 +1522,82 @@ function renderDownloadsPage(page) {
   }
 }
 
+/** ===== 页面视频（嗅探清单） ===== */
+
+function renderVideosPage(page) {
+  const s = state.sniff;
+  page.appendChild(el('h1', '', '页面视频'));
+
+  const head = el('div', 'row');
+  const rescan = el('button', 'btn', '重新嗅探');
+  rescan.onclick = async () => {
+    rescan.disabled = true;
+    rescan.textContent = '嗅探中…';
+    state.sniff = await jbi.invoke('sniff:rescan', {});
+    renderInternalPage(INTERNAL_PREFIX + 'videos');
+  };
+  head.appendChild(rescan);
+  if (s.pageUrl) {
+    const back = el('button', 'btn ghost', '回到原页面');
+    back.style.marginLeft = '8px';
+    back.onclick = () => navigateActive(s.pageUrl);
+    head.appendChild(back);
+  }
+  page.appendChild(head);
+  page.appendChild(el('p', 'muted', `嗅探来源：${esc(s.pageUrl || '（这个标签还不是网页）')}`));
+
+  if (!s.items.length) {
+    const card = el('div', 'card');
+    card.style.marginTop = '12px';
+    card.appendChild(el('div', 'empty', '没嗅到可取用的视频地址'));
+    card.appendChild(el('div', 'muted', '可以照这几条排查：① 先把页面里的视频点起来播一会儿（流媒体要等播放器发出请求才有货），再点上面「重新嗅探」；② 这个标签关了 JavaScript 时页面层扫不了，只剩网络层那条路；③ 只有 blob:/data: 的页面内对象地址拿不到手，这类本来也只在页面里播得起来。'));
+    page.appendChild(card);
+    updateSniffEntry(activeTab(), true);
+    return;
+  }
+
+  const card = el('div', 'card');
+  card.style.marginTop = '12px';
+  page.appendChild(card);
+  for (const it of s.items) {
+    const row = el('div', 'list-item');
+    const thumb = it.poster
+      ? `<img class="sniff-thumb" src="${esc(it.poster)}" alt="">`
+      : '<div class="sniff-thumb" style="text-align:center;line-height:54px;color:var(--text-3)">🎬</div>';
+    const meta = [it.format, it.host, it.durationLabel, it.bytesLabel, it.viaNetwork ? '网络层' : '页面层'].filter(Boolean).join(' · ');
+    row.innerHTML = `${thumb}<div class="li-main"><div class="li-title">${esc(it.displayName)}</div>
+      <div class="li-sub">${esc(meta)}</div>
+      <div class="li-sub" style="word-break:break-all;white-space:normal">${esc(it.url)}</div></div>`;
+    const streamy = it.kind === 'hls' || it.kind === 'dash';
+    const play = el('button', 'btn', it.playable ? '播放' : '系统播放器');
+    play.title = it.playable ? '在新标签里用 Chromium 播' : 'Chromium 不播这种流，交给系统默认程序';
+    play.onclick = async () => {
+      const r = await jbi.invoke('sniff:action', { cmd: it.playable ? 'play' : 'external', url: it.url, tabId: s.tabId });
+      if (!r.ok) toast(r.error || '没打开', true);
+      else if (!it.playable) toast(`已交给系统默认程序打开（Chromium 放不了 ${it.format}）`);
+    };
+    const dl = el('button', 'btn ghost', '下载');
+    dl.title = streamy ? '下的是清单文件（.m3u8/.mpd），不是视频本身；要整条流请用播放器或第三方下载器' : '下载到本机下载目录';
+    dl.onclick = async () => {
+      const r = await jbi.invoke('sniff:action', { cmd: 'download', url: it.url, tabId: s.tabId });
+      if (r.ok) { dl.textContent = '已加入下载'; toast(streamy ? '清单已开始下载（那是个文本清单，不是视频）' : '已开始下载，进度在「下载内容」里'); }
+      else toast(r.error || '下载没起来', true);
+    };
+    const cp = el('button', 'btn ghost', '复制链接');
+    cp.onclick = async () => {
+      const r = await jbi.invoke('sniff:action', { cmd: 'copy', url: it.url, tabId: s.tabId });
+      toast(r.ok ? '已复制' : (r.error || '复制失败'), !r.ok);
+    };
+    row.appendChild(play);
+    row.appendChild(dl);
+    row.appendChild(cp);
+    card.appendChild(row);
+  }
+  const fromNetwork = s.items.filter((x) => x.viaNetwork).length;
+  page.appendChild(el('p', 'muted', `共 ${s.items.length} 条 · 网络层抓到 ${fromNetwork} 条 · 页面层扫出 ${s.items.length - fromNetwork} 条 · 换页就清空`));
+  updateSniffEntry(activeTab(), true);
+}
+
 /** ===== 关于页 ===== */
 
 function renderAboutPage(page) {
@@ -1518,6 +1643,8 @@ jbi.on('tabs:state', async (s) => {
   applySpace();
   // 切空间等于换了一库数据，先刷新再画
   if (prevSpace !== state.space) await refreshData();
+  // 每个标签各有一份嗅探清单，活动标签一变就要重新拉（主进程也会推，这里兜住先后顺序）
+  if (prevActive !== s.activeId || prevSpace !== state.space) state.sniff = await jbi.invoke('sniff:list', {});
   renderTabstrip();
   renderToolbar();
 
@@ -1548,6 +1675,13 @@ jbi.on('theme:changed', (t) => {
 jbi.on('downloads:state', (d) => {
   state.downloads = d.items;
   if (activePage === 'downloads') renderInternalPage(INTERNAL_PREFIX + 'downloads');
+});
+
+jbi.on('sniff:state', (d) => {
+  state.sniff = d || { items: [], pageUrl: '', pageTitle: '', tabId: null };
+  const t = activeTab();
+  updateSniffEntry(t, isInternal(t));
+  if (activePage === 'videos') renderInternalPage(INTERNAL_PREFIX + 'videos');
 });
 
 jbi.on('sync:state', (s) => {

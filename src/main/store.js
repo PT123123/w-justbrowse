@@ -130,6 +130,8 @@ class DataStore {
       doNotTrack: true,
       textZoom: 100,
       askDownloadLocation: false,
+      downloadPath: '',               // 空 = 系统下载目录
+      mediaSniffing: true,           // 视频嗅探（网络层收集 + 页面层扫描）
       easyListFetchedAt: 0,
     });
 
@@ -178,7 +180,8 @@ class DataStore {
       title: bm.title || bm.url,
       url: bm.url,
       folder: bm.folder ?? null,
-      faviconUrl: bm.faviconUrl ?? null,
+      // 远端快照不带图标，合并时别让本地图标被 null 洗掉（重导航前拿不回来）
+      faviconUrl: bm.faviconUrl ?? (idx >= 0 ? items[idx].faviconUrl : null) ?? null,
       createdAt: bm.createdAt || Date.now(),
       updatedAt: bm.updatedAt || Date.now(),
       orderIndex: idx >= 0 ? items[idx].orderIndex : items.length,

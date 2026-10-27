@@ -5,7 +5,7 @@
  * 模块装配：
  *   DataStore/SecureStore（本地数据，按空间分库） → AdBlock（过滤） → DarkMode（强制深色）
  *   → UserScriptEngine（油猴） → TabManager（多标签壳 + 主空间/独立空间）→ SpaceLock（进独立空间的验证）
- *   → DownloadManager → SyncController（局域网同步，与 Android 互通，只走主空间） → IPC
+ *   → MediaSniffer（页面视频嗅探）→ DownloadManager → SyncController（局域网同步，与 Android 互通，只走主空间） → IPC
  */
 
 const { app, BrowserWindow, nativeTheme, session } = require('electron');
@@ -19,6 +19,7 @@ const { AdBlock } = require('./adblock/interceptor');
 const { DarkMode } = require('./darkmode/injector');
 const { UserScriptEngine } = require('./userscripts/engine');
 const { TabManager, HOME_URL } = require('./tabs');
+const { MediaSniffer } = require('./media/sniffer');
 const { DownloadManager } = require('./downloads');
 const { SyncController } = require('./sync/controller');
 const { registerIpc } = require('./ipc');
@@ -112,6 +113,7 @@ app.whenReady().then(async () => {
   const adblock = new AdBlock({ userDataDir, store });
   dark = new DarkMode({ store });
   const userscripts = new UserScriptEngine({ store });
+  const media = new MediaSniffer({ store, win: null });
 
   tabManager = new TabManager({
     win,
@@ -119,12 +121,14 @@ app.whenReady().then(async () => {
     adblock,
     userscripts,
     dark,
+    media,
     saveTabsFile: path.join(userDataDir, 'open-tabs.json'),
   });
 
   const downloads = new DownloadManager({ win: null, store, userDataDir });
-  // 两个持久会话都挂下载监听（下载历史全局共享，与 Android 一致）
-  for (const partition of ['persist:main', 'persist:private']) {
+  // 三个会话都挂下载监听（下载历史全局共享，与 Android 一致）；
+  // 漏掉 jb-incognito 的话无痕标签的下载既不落历史、也不走「询问保存位置」和同名加序号
+  for (const partition of ['persist:main', 'persist:private', 'jb-incognito']) {
     session.fromPartition(partition).on('will-download', (event, item, wc) => downloads.handle(event, item, wc));
   }
 
@@ -132,6 +136,7 @@ app.whenReady().then(async () => {
     store,
     deviceId: store.meta.data.deviceId,
     mainWindow: null,
+    secureStore,
   });
 
   // 先创建窗口（给 win 赋值），再把窗口注入各模块、挂 IPC 与一次性钩子
@@ -139,9 +144,10 @@ app.whenReady().then(async () => {
 
   tabManager.win = win;
   downloads.win = win;
+  media.win = win;
   sync.setMainWindow(win);
 
-  registerIpc({ win, store, tabManager, sync, adblock, downloads, userscripts, secureStore, dark, spaceLock });
+  registerIpc({ win, store, tabManager, sync, adblock, downloads, userscripts, secureStore, dark, spaceLock, media });
 
   win.webContents.once('did-finish-load', () => {
     // 提前问一次 Windows Hello 可用性并缓存，用户点独立空间时不用再等 PowerShell
@@ -228,7 +234,13 @@ app.on('before-quit', async (e) => {
   if (sync && !sync._disposed) {
     e.preventDefault();
     sync._disposed = true;
-    await sync.dispose();
+    // dispose 里要关 mDNS 与 HTTP 服务，任何一步抛了都不能把进程挂在这儿：
+    // 残留进程还占着单实例锁，用户再点开就是「闪一下没窗口」
+    try {
+      await sync.dispose();
+    } catch (err) {
+      console.warn('[quit] 同步服务收尾失败（忽略）:', err.message);
+    }
     tabManager?.destroy();
     app.exit(0);
   }
