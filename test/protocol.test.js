@@ -9,6 +9,8 @@
  *   6. 独立空间验证锁（两档模式、PIN 哈希参数、拦截与回落）
  *   7. 从其他浏览器导入（Chromium 书签/历史/密码 + 合并语义）
  *   8. 独立空间密文落盘（信封、迁移、换钥匙后拒写）
+ *   9. 视频嗅探的分类护栏与展示名
+ *  10. 稳定性护栏（webRequest 必回调 / 安全 send / 坏快照 / 坏文件自愈 / 畸形请求）
  *
  * 运行：npm test
  */
@@ -23,7 +25,7 @@ const crypto = require('crypto');
 const { mergeBookmarks, mergeHistory, mergeScripts } = require('../src/main/sync/lww');
 const vault = require('../src/main/sync/vault');
 const { buildSnapshot, applySnapshot } = require('../src/main/sync/snapshot');
-const { DataStore } = require('../src/main/store');
+const { DataStore, JsonStore, SPACE_MAIN } = require('../src/main/store');
 const { SyncServer } = require('../src/main/sync/server');
 const client = require('../src/main/sync/client');
 const { patternToRegExp } = require('../src/main/adblock/engine');
@@ -779,6 +781,210 @@ console.log('\n[4] 同步 HTTP 端点全链路');
     assert.equal(durationLabel(0), null);
     assert.equal(displayName({ name: '片名', url: 'https://x/a.mp4' }), '片名');
     assert.equal(displayName({ name: '', url: 'https://x/%E8%8A%B1%E5%AD%97.mp4?v=1' }), '花字.mp4');
+  });
+
+  /** ===== 10. 稳定性护栏 ===== */
+  console.log('\n[10] 稳定性护栏：一处出错不等于整个应用没了');
+
+  const { sendable, safeSend, guardWebRequest } = require('../src/main/diag');
+
+  check('webRequest 护栏：钩子里抛异常也要给 Chromium 一个答复（放行）—— 不回调就是请求永远挂着、页面白屏到超时', () => {
+    const calls = [];
+    const fn = guardWebRequest('t', () => { throw new Error('规则解析炸了'); });
+    fn({ url: 'https://x/1' }, (r) => calls.push(r));
+    assert.deepStrictEqual(calls, [{}]);
+  });
+
+  check('webRequest 护栏：钩子忘了回调，收尾按放行', () => {
+    const calls = [];
+    guardWebRequest('t', () => { /* 什么都没回 */ })({}, (r) => calls.push(r));
+    assert.deepStrictEqual(calls, [{}]);
+  });
+
+  check('webRequest 护栏：钩子答过一次后兜底不再答第二次（回调只能有一次）（control）', () => {
+    const calls = [];
+    guardWebRequest('t', (details, reply) => reply({ cancel: true }))({}, (r) => calls.push(r));
+    assert.deepStrictEqual(calls, [{ cancel: true }]);
+  });
+
+  check('安全 send：窗口/文档先没了或 send 自己抛，一律换成 false，不能把事件回调带下去', () => {
+    const winLike = (o = {}) => ({
+      isDestroyed: () => !!o.winGone,
+      webContents: o.wcGone ? null : { isDestroyed: () => false, send: () => { if (o.throwOnSend) throw new Error('Object has been destroyed'); } },
+    });
+    assert.strictEqual(sendable(null), false);
+    assert.strictEqual(safeSend(undefined, 'x', 1), false);
+    assert.strictEqual(safeSend(winLike({ winGone: true }), 'x', 1), false, '窗口正在销毁');
+    assert.strictEqual(safeSend(winLike({ wcGone: true }), 'x', 1), false, '文档已经没了');
+    assert.strictEqual(safeSend(winLike({ throwOnSend: true }), 'x', 1), false, 'send 半路抛了');
+    assert.strictEqual(safeSend(winLike(), 'x', 1), true, '[control] 活窗口要真的发出去，不能全判成 false');
+  });
+
+  check('远端快照字段乱来（字符串当数组、条目不是对象）：不抛，且好的那条照样入库', () => {
+    const store = tmpStore();
+    const stats = applySnapshot(store, {
+      deviceName: '旧版本手机',
+      bookmarks: '我不是数组',
+      history: [null, 42, '也不是对象', { id: 'good', url: 'https://ok.example.com', title: '好的那条', visitedAt: 5, visitCount: 1 }],
+      scripts: { id: '我也不是数组' },
+      vault: 123,
+    });
+    assert.ok(store.listHistory().some((h) => h.id === 'good'), '[control] 坏条目不能把好的那条一起带下去');
+    assert.strictEqual(stats.history, 1);
+    assert.strictEqual(stats.vaultSkipped, true, '没配口令时 vault 标成跳过，而不是崩在解密上');
+  });
+
+  check('远端脚本条目的 matches/grants 是字符串数组：护栏不能把它们当成「不是对象」全滤掉（control）', () => {
+    const store = tmpStore();
+    applySnapshot(store, {
+      deviceName: '手机',
+      scripts: [{ id: 's9', name: 'demo', matches: ['*://*/*'], grants: ['GM_SET_VALUE', 'BOGUS_X'], source: '// ==UserScript==', runAt: 'DOCUMENT_START', updatedAt: 5 }],
+    });
+    const sc = store.getScript('s9');
+    assert.deepStrictEqual(sc.matches, ['*://*/*']);
+    assert.deepStrictEqual(sc.grants, ['GM_SET_VALUE'], '合法 grant 要留下，非法的滤掉');
+  });
+
+  check('远端快照整包不是对象：全 0 的 stats，本地库一条都没被动过（control）', () => {
+    const store = tmpStore();
+    store.upsertBookmark({ id: 'keep', title: '本机书签', url: 'https://keep.example.com', createdAt: 1, updatedAt: 1 });
+    for (const bad of [null, undefined, '字符串', 42, true]) {
+      const stats = applySnapshot(store, bad);
+      assert.deepStrictEqual([stats.bookmarks, stats.history, stats.scripts], [0, 0, 0]);
+    }
+    assert.strictEqual(store.listBookmarks().length, 1);
+  });
+
+  await acheck('同步服务：畸形请求与本机合并失败都不把进程带下去（control：之后正常请求照旧通）', async () => {
+    const net = require('net');
+    const http = require('http');
+    const store = tmpStore();
+    store.upsertBookmark({ id: 'pc1', title: '本机', url: 'https://pc.example.com', createdAt: 1, updatedAt: 1 });
+    const server = new SyncServer({
+      port: 28791,
+      getSnapshot: () => buildSnapshot(store, { deviceId: 'pc-1', deviceName: 'PC' }),
+      onRemoteSnapshot: () => { throw new Error('本机合并就是要炸'); },
+      log: () => {},
+    });
+    const port = await server.start();
+    try {
+      // 连上就灌垃圾字节 + 立刻断开：对端可能是扫描器，也可能是半开的连接
+      await new Promise((resolve) => {
+        const sock = net.connect(port, '127.0.0.1', () => sock.write('GARBAGE not http\r\n\r\n'));
+        sock.on('close', resolve);
+        sock.on('error', resolve);
+        setTimeout(() => { sock.destroy(); resolve(); }, 1500);
+      });
+
+      assert.ok(await client.healthCheck('127.0.0.1', port), '畸形请求之后 /health 还要能答');
+      const snap = await client.pullSnapshot('127.0.0.1', port);
+      assert.ok(snap && snap.bookmarks.some((b) => b.id === 'pc1'), '[control] 正常 GET 不受畸形请求影响');
+
+      // 本机合并异常必须是「对端看得见失败」，不能报成推送成功
+      const pushed = await client.pushSnapshot('127.0.0.1', port, {
+        version: 1, deviceId: 'phone-1', deviceName: '手机', timestamp: Date.now(),
+        bookmarks: [{ id: 'pb1', title: '手机书签', url: 'https://phone.example.com', folder: null, createdAt: 1, updatedAt: 999 }],
+        history: [], scripts: [], settings: {}, vault: null,
+      });
+      assert.strictEqual(pushed, false, '本机合并炸了要回 5xx，不能让手机以为推成功了');
+
+      const raw = await new Promise((resolve, reject) => {
+        const req = http.request({ port, method: 'POST', path: '/push' }, (res) => {
+          let body = '';
+          res.on('data', (c) => { body += c; });
+          res.on('end', () => resolve({ status: res.statusCode, body }));
+        });
+        req.on('error', reject);
+        req.end('{这不是 JSON');
+      });
+      assert.strictEqual(raw.status, 400, '坏 JSON 是对端的锅，回 400 而不是把异常抛给 route 外面');
+      assert.strictEqual(JSON.parse(raw.body).ok, false);
+
+      // 半途断开的 body：不能留一条永远不结束的 Promise 吊在服务里
+      await new Promise((resolve) => {
+        const req = http.request({ port, method: 'POST', path: '/push' }, (res) => { res.on('data', () => {}); res.on('end', resolve); });
+        req.on('error', () => {});
+        req.write('{"deviceName":"半截');
+        req.destroy();
+        setTimeout(resolve, 800);
+      });
+      assert.ok(await client.healthCheck('127.0.0.1', port), '断开一半的推送之后服务还活着');
+
+      // 快照构建本身炸了（坏文件/内存不足）也要有明确答复，而不是把请求吊死
+      const sick = new SyncServer({ port: 28792, getSnapshot: () => { throw new Error('本地库读不出来'); }, onRemoteSnapshot: () => {}, log: () => {} });
+      const sickPort = await sick.start();
+      try {
+        assert.strictEqual(await client.pullSnapshot('127.0.0.1', sickPort), null, '拉取方看到的是失败而不是挂住');
+        assert.ok(await client.healthCheck('127.0.0.1', sickPort), '[control] 快照构建失败不影响服务本身');
+      } finally {
+        await sick.stop();
+      }
+    } finally {
+      await server.stop();
+    }
+  });
+
+  await acheck('服务重复 stop 不会卡住退出（close 只能 resolve 一次）', async () => {
+    const s = new SyncServer({ port: 28793, getSnapshot: () => ({}), onRemoteSnapshot: () => {}, log: () => {} });
+    await s.start();
+    await s.stop();
+    await s.stop();
+    assert.ok(true);
+  });
+
+  await acheck('坏文件自愈：主文件被截断 → 挪成 .corrupt 留档、用上一份 .bak 恢复，一条不丢', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jb-corrupt-'));
+    const file = path.join(dir, 'bookmarks.json');
+    const defaults = { items: [] };
+    const s1 = new JsonStore(file, defaults);
+    s1.data.items.push({ id: 'keep', title: '保留的书签', url: 'https://keep.example.com', createdAt: 1, updatedAt: 1 });
+    s1.saveNow();
+    assert.strictEqual(fs.existsSync(`${file}.bak`), false, '[control] 首份文件没有旧版本可备份，不该凭空造一个 .bak');
+    s1.data.items.push({ id: 'v2', title: '第二条', url: 'https://v2.example.com', createdAt: 1, updatedAt: 1 });
+    s1.saveNow();
+    assert.ok(fs.existsSync(`${file}.bak`), '第二次落盘要把上一份留成 .bak');
+
+    // 模拟写一半断电：主文件只剩半截 JSON，上一份 .bak 还是好的
+    fs.writeFileSync(file, '{"items":[{"id":"half","tit', 'utf8');
+    const s2 = new JsonStore(file, defaults);
+    assert.deepStrictEqual(s2.data.items.map((b) => b.id), ['keep'], '要回上一份 .bak（少一条，但比清空强），而不是停在默认值');
+    assert.ok(fs.readdirSync(dir).some((f) => f.startsWith('bookmarks.json.corrupt-')), '坏的那一份得留着，删掉等于替用户决定这份数据不要了');
+
+    // [control] 恢复出来的这一轮必须还能写：写进去的东西重开得见，自愈不能只读不写
+    s2.data.items.push({ id: 'new', title: '新的', url: 'https://new.example.com', createdAt: 2, updatedAt: 2 });
+    s2.saveNow();
+    const s3 = new JsonStore(file, defaults);
+    assert.deepStrictEqual(s3.data.items.map((b) => b.id).sort(), ['keep', 'new']);
+  });
+
+  await acheck('没有 .bak 的坏文件：按默认值起步但绝不抛，原始字节仍留在磁盘上', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jb-corrupt2-'));
+    const file = path.join(dir, 'history.json');
+    fs.writeFileSync(file, '这不是 JSON', 'utf8');
+    const s = new JsonStore(file, { items: [] });
+    assert.deepStrictEqual(s.data.items, []);
+    const left = fs.readdirSync(dir).filter((f) => f.startsWith('history.json.corrupt-'));
+    assert.strictEqual(left.length, 1, '隔离出来的那一份要能找得到');
+    assert.strictEqual(fs.readFileSync(path.join(dir, left[0]), 'utf8'), '这不是 JSON', '隔离不能改字节');
+  });
+
+  await acheck('读不出（被占用/是目录）时标成只读：这一轮拒写，绝不把「读不到」写成「这台机器上没数据」', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jb-sealed-'));
+    const file = path.join(dir, 'bookmarks.json');
+    fs.mkdirSync(file); // 路径上是个目录：readFileSync 必抛 EISDIR，等价于「读不出」
+    const s = new JsonStore(file, { items: [] });
+    assert.strictEqual(s.sealed, true);
+    s.data.items.push({ id: 'x' });
+    s.saveNow();
+    assert.ok(fs.existsSync(file) && fs.readdirSync(file).length === 0, '[control] 目录没被写成文件，一个字节都没动');
+  });
+
+  check('历史只长不剪会把落盘与内存一起拖死：超上限裁到 HISTORY_LIMIT', () => {
+    const store = tmpStore();
+    const items = store.historyStore(SPACE_MAIN).data.items;
+    for (let i = 0; i < 10300; i++) items.unshift({ id: `h${i}`, url: `https://x/${i}`, title: 't', visitedAt: i, visitCount: 1 });
+    store.pruneHistory(SPACE_MAIN);
+    assert.strictEqual(store.historyStore(SPACE_MAIN).data.items.length, 10000);
   });
 
   console.log(`\n测试结束：${passed} 项通过，exitCode=${process.exitCode || 0}`);

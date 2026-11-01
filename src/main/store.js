@@ -11,6 +11,10 @@
  *
  * 空间（对应 Android SpaceId）：历史 / 书签 / 密码各自一份文件，
  * MAIN 沿用旧文件名（history.json…），PRIVATE 用 -private 后缀，老数据无需迁移。
+ *
+ * 落盘规矩（JsonStore）：tmp 写完再 rename 盖（不会留下半截文件），盖之前把上一份存成 `.bak`；
+ * 读到不合法 JSON 时把原文件挪成 `.corrupt-<时间>` 保字节、优先用 `.bak` 恢复；
+ * 文件读不出或被别人占用时一律**拒写**，「我这次没读到」绝不能写成「这台机器上没有数据」。
  */
 
 const fs = require('fs');
@@ -18,36 +22,104 @@ const path = require('path');
 const crypto = require('crypto');
 const { isEnvelope } = require('./keyring');
 
+/** 单次落盘的内联重试（Windows 上杀软/索引正在读这个文件时 rename 会撞 EBUSY） */
+const WRITE_ATTEMPTS = 3;
+const RETRY_DELAY_MS = [0, 60, 180];
+/** 内联重试全失败后，隔这么久再自己试一次（不改数据，只是把内存里那份再写一遍） */
+const WRITE_RETRY_LATER_MS = 5000;
+
+function sleepSync(ms) {
+  if (!ms) return;
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch (_) { /* 没有 SharedArrayBuffer 就立刻重试 */ }
+}
+
+/** 把读不出来的文件挪走留档（不删）—— 删掉等于替用户决定了这份数据不要了 */
+function quarantine(file) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const bad = `${file}.corrupt-${stamp}`;
+  try {
+    fs.renameSync(file, bad);
+    return bad;
+  } catch (_) {
+    try {
+      fs.copyFileSync(file, bad);
+      return bad;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
 class JsonStore {
   constructor(file, defaults = {}, cipher = null) {
     this.file = file;
     this.cipher = cipher;
-    /** 文件是密文但主密钥拿不到（换过 Windows 账户）：读当空、写一律拒绝，绝不把数据覆盖成空的 */
+    /** 文件里的数据解不开/读不出：读当空、写一律拒绝，绝不把数据覆盖成空的 */
     this.sealed = false;
     this._data = defaults;
     this._timer = null;
+    this._writeFailed = false;
+    this._read(defaults);
+  }
+
+  /**
+   * 读一次库，三种结局分开处理：
+   * - 没有这个文件 → 用默认值（首启动）
+   * - 文件在但读不出（被别的进程占用/没权限）→ 标成 sealed：这一轮当空库用，但**拒写**，
+   *   否则「读不到」会被写成「这台机器上一条记录都没有」，把真数据洗掉
+   * - 文件在、读得出但不是合法 JSON（写一半断电/被人截断）→ 挪成 .corrupt-<时间> 保字节，
+   *   再试同目录的 .bak；两条都断了才按默认值起步
+   */
+  _read(defaults) {
+    let text;
     try {
-      if (fs.existsSync(file)) {
-        const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (isEnvelope(raw)) {
-          if (!cipher) {
-            this.sealed = true;
-            console.error(`[store] ${path.basename(file)} 是加密的，但主密钥不可用（Windows 账户变了？）—— 只读不写`);
-          } else {
-            try {
-              this._data = { ...defaults, ...JSON.parse(cipher.open(raw)) };
-            } catch (e) {
-              this.sealed = true;
-              console.error(`[store] ${path.basename(file)} 解密失败:`, e.message);
-            }
-          }
-        } else {
-          this._data = { ...defaults, ...raw };
-        }
+      if (!fs.existsSync(this.file)) return;
+      text = fs.readFileSync(this.file, 'utf8');
+    } catch (e) {
+      this.sealed = true;
+      console.error(`[store] 读不出 ${path.basename(this.file)}（${e.message}）—— 这一轮只读不写，免得把它盖成空的`);
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (e) {
+      this._healCorrupt(defaults, e);
+      return;
+    }
+    if (isEnvelope(parsed)) {
+      if (!this.cipher) {
+        this.sealed = true;
+        console.error(`[store] ${path.basename(this.file)} 是加密的，但主密钥不可用（Windows 账户变了？）—— 只读不写`);
+        return;
+      }
+      try {
+        this._data = { ...defaults, ...JSON.parse(this.cipher.open(parsed)) };
+      } catch (e) {
+        this.sealed = true;
+        console.error(`[store] ${path.basename(this.file)} 解密失败:`, e.message);
+      }
+      return;
+    }
+    this._data = { ...defaults, ...parsed };
+  }
+
+  _healCorrupt(defaults, err) {
+    const name = path.basename(this.file);
+    const moved = quarantine(this.file);
+    console.error(`[store] ${name} 不是合法 JSON（${err.message}）`
+      + (moved ? `，原文件已挪到 ${path.basename(moved)} 留档` : '，原文件挪不走，只能放弃恢复'));
+    const bak = `${this.file}.bak`;
+    try {
+      if (fs.existsSync(bak)) {
+        this._data = { ...defaults, ...JSON.parse(fs.readFileSync(bak, 'utf8')) };
+        console.warn(`[store] ${name} 用上一份 .bak 恢复了（不是最新的，但比空库强）`);
+        return;
       }
     } catch (e) {
-      console.error(`[store] 读取失败 ${path.basename(file)}:`, e.message);
+      console.error(`[store] ${name}.bak 也读不出（${e.message}），按默认值起步`);
     }
+    this._data = { ...defaults };
   }
 
   get data() {
@@ -81,13 +153,42 @@ class JsonStore {
       console.error(`[store] 拒写 ${path.basename(this.file)}：里面的数据解不开，不能拿空库覆盖它`);
       return;
     }
+    let payload;
     try {
       const json = JSON.stringify(this._data, null, 1);
-      const tmp = this.file + '.tmp';
-      fs.writeFileSync(tmp, this.cipher ? this.cipher.encrypt(json) : json, 'utf8');
-      fs.renameSync(tmp, this.file);
+      payload = this.cipher ? this.cipher.encrypt(json) : json;
     } catch (e) {
-      console.error(`[store] 写入失败 ${path.basename(this.file)}:`, e.message);
+      console.error(`[store] 序列化失败 ${path.basename(this.file)}:`, e.message);
+      return;
+    }
+    const tmp = `${this.file}.${process.pid}.tmp`;
+    for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt++) {
+      sleepSync(RETRY_DELAY_MS[attempt]);
+      try {
+        fs.writeFileSync(tmp, payload, 'utf8');
+        // 先把上一份留成 .bak 再盖：下一次读不出时就有东西可回，代价是一次同目录复制
+        try {
+          if (fs.existsSync(this.file)) fs.copyFileSync(this.file, `${this.file}.bak`);
+        } catch (_) { /* 备份失败不挡住这次落盘 */ }
+        fs.renameSync(tmp, this.file);
+        if (this._writeFailed) {
+          this._writeFailed = false;
+          console.warn(`[store] ${path.basename(this.file)} 又能写得进了`);
+        }
+        return;
+      } catch (e) {
+        try { fs.rmSync(tmp, { force: true }); } catch (_) { /* noop */ }
+        if (attempt === WRITE_ATTEMPTS - 1) {
+          if (!this._writeFailed) {
+            console.error(`[store] 写入失败 ${path.basename(this.file)}（${e.message}）：内存里那份还在，稍后自动再试`);
+            this._writeFailed = true;
+          }
+          this._timer = setTimeout(() => {
+            this._timer = null;
+            this.saveNow();
+          }, WRITE_RETRY_LATER_MS);
+        }
+      }
     }
   }
 }
@@ -292,6 +393,9 @@ class DataStore {
       });
     }
     store.saveSoon();
+    // 记账之后顺带修剪：不修就只进不出，攒几年后一次落盘要重写十几兆。
+    // 留出 200 条余量再修，免得每来一条新地址都排一次两万条
+    if (items.length > HISTORY_LIMIT + 200) this.pruneHistory(space);
   }
 
   updateHistoryMeta(url, { title, faviconUrl }, space = SPACE_MAIN) {

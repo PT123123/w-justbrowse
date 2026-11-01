@@ -24,10 +24,22 @@ const { DownloadManager } = require('./downloads');
 const { SyncController } = require('./sync/controller');
 const { registerIpc } = require('./ipc');
 const { JsonStore } = require('./store');
+const diag = require('./diag');
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 }
+
+// 日志与兜底要赶在第一句可能出错的代码之前：崩在启动中途时，那行堆栈就是唯一的线索
+diag.initLogFile(app.getPath('userData'));
+diag.installProcessGuards();
+
+app.on('second-instance', () => {
+  if (win) {
+    if (win.isMinimized()) win.restore();
+    win.focus();
+  }
+});
 
 /** @type {BrowserWindow} */
 let win = null;
@@ -35,6 +47,11 @@ let store = null;
 let tabManager = null;
 let sync = null;
 let dark = null;
+
+// 主进程出错时在界面上说一句（消息本体只进日志文件），别让「点了没反应」成为唯一症状
+diag.setErrorSink(() => diag.safeSend(win, 'chrome:command', 'main-error'));
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * DPAPI 取主密钥要起一个 PowerShell（实测 0.5s 上下），所以在这里就开始，跟 Electron 自己的初始化并跑；
@@ -77,11 +94,30 @@ function createWindow() {
     if (level >= 2) console.log(`[renderer:${level}] ${message} @ ${sourceId}:${line}`);
   });
 
+  // chrome UI 自己的进程崩了：整个界面会定格在那一帧，重画一次是唯一能自己活过来的路子。
+  // 连续崩（坏主题/坏数据每次都撞同一句）时别无限重开 —— 停下来说一句，把日志路径交给用户。
+  let chromeCrashes = [];
+  const chromeWc = win.webContents;
+  chromeWc.on('render-process-gone', (_, details) => {
+    const now = Date.now();
+    chromeCrashes = chromeCrashes.filter((t) => now - t < 20000);
+    chromeCrashes.push(now);
+    console.error(`[chrome] 界面进程退出 reason=${details.reason} exitCode=${details.exitCode}（${chromeCrashes.length} 次/20s）`);
+    if (chromeCrashes.length >= 3) {
+      console.error('[chrome] 界面反复崩溃，停止自动重载；日志见 ' + (diag.getLogPath() || '(写不出来)'));
+      return;
+    }
+    if (!chromeWc.isDestroyed()) chromeWc.reloadIgnoringCache();
+  });
+  win.on('unresponsive', () => console.warn('[chrome] 界面无响应（可能被同步/PowerShell 调用堵住）'));
+  win.on('responsive', () => console.log('[chrome] 界面恢复响应'));
+
   win.on('maximize', () => tabManager?.layout());
   win.on('unmaximize', () => tabManager?.layout());
   win.on('enter-full-screen', () => tabManager?.layout());
   win.on('leave-full-screen', () => tabManager?.layout());
   win.on('resize', () => tabManager?.layout());
+  win.on('close', () => console.log('[chrome] 窗口收到 close（正常退出与点叉都走这里）'));
   win.on('closed', () => { win = null; });
 
   // chrome UI
@@ -90,7 +126,7 @@ function createWindow() {
   // 无痕会话请求头同样走 TabManager 配置（已 setupSession）
 
   nativeTheme.on('updated', () => {
-    win?.webContents?.send('theme:changed', {
+    diag.safeSend(win, 'theme:changed', {
       mode: store.settings.data.themeMode,
       variant: store.settings.data.darkThemeVariant,
       shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
@@ -208,40 +244,50 @@ app.whenReady().then(async () => {
   });
 
   tabManager.on('fullscreen', (isFull) => {
-    win?.webContents?.send('chrome:fullscreen', isFull);
+    diag.safeSend(win, 'chrome:fullscreen', isFull);
     if (!isFull) tabManager.layout();
-  });
-
-  app.on('second-instance', () => {
-    if (win) {
-      if (win.isMinimized()) win.restore();
-      win.focus();
-    }
   });
 
   app.on('activate', () => {
     if (!win) createWindow();
   });
+}).catch((e) => {
+  // 装配中途炸了（主密钥、磁盘、session 任一环节）：进程还活着但没有窗口，
+  // 用户看到的是「双击图标闪一下就没影」—— 必须把话说出来，并留下日志路径
+  console.error('[启动] 主进程装配失败:', e);
+  try {
+    require('electron').dialog.showErrorBox(
+      'JustBrowse 启动失败',
+      `${e.message}\n\n日志：${diag.getLogPath() || '（写不出来）'}`
+    );
+  } catch (_) { /* 没有对话框也不能把兜底再抛一遍 */ }
+  app.exit(1);
 });
 
 app.on('window-all-closed', () => {
+  // 「窗口没了」是最难复盘的一种退出：没这一行，日志里只会剩下启动那几句，看不出来是谁把应用带走的
+  console.log('[quit] window-all-closed —— 主窗口不在了，按退出处理');
   app.quit();
 });
 
+app.on('quit', (_, code) => console.log(`[quit] 进程退出 code=${code}`));
+
 app.on('before-quit', async (e) => {
-  if (store) store.flushAll();
-  tabManager?.flushTabs();
+  console.log('[quit] before-quit —— 开始收尾（落盘 + 同步服务关门）');
+  // 落盘这一步绝不把退出流程带进异常：数据在内存里，写不进只可能是磁盘满/被别人占用
+  try { store?.flushAll(); } catch (err) { console.error('[quit] 数据落盘失败:', err.message); }
+  try { tabManager?.flushTabs(); } catch (err) { console.error('[quit] 标签状态落盘失败:', err.message); }
   if (sync && !sync._disposed) {
     e.preventDefault();
     sync._disposed = true;
-    // dispose 里要关 mDNS 与 HTTP 服务，任何一步抛了都不能把进程挂在这儿：
-    // 残留进程还占着单实例锁，用户再点开就是「闪一下没窗口」
+    // dispose 里要关 mDNS 与 HTTP 服务，任何一步抛了或挂住都不能把进程留在这儿：
+    // 残留进程还占着单实例锁，用户再点开就是「闪一下没窗口」—— 所以最多陪它等 3 秒
     try {
-      await sync.dispose();
+      await Promise.race([sync.dispose(), sleep(3000).then(() => 'timeout')]);
     } catch (err) {
       console.warn('[quit] 同步服务收尾失败（忽略）:', err.message);
     }
-    tabManager?.destroy();
+    try { tabManager?.destroy(); } catch (err) { console.warn('[quit] 标签收尾失败（忽略）:', err.message); }
     app.exit(0);
   }
 });

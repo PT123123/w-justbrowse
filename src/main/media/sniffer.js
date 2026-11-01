@@ -13,6 +13,8 @@
  * 结果只在内存里，按标签 id 存；主框架换页就清一次（无痕标签因此天然不落盘）。
  */
 
+const { safeSend } = require('../diag');
+
 const HLS_EXT = /\.(m3u8|m3u)(\?|#|$)/i;
 const DASH_EXT = /\.mpd(\?|#|$)/i;
 /** 直链文件后缀；.ts 单列（见 classify 里的分段过滤） */
@@ -212,10 +214,9 @@ class MediaSniffer {
 
   /** 只推当前活动标签的清单：顶栏徽标与嗅探页都看这一份 */
   notify(tab) {
-    if (!this.win || this.win.isDestroyed()) return;
     const payload = this.list(tab.id);
     payload.tabId = tab.id;
-    this.win.webContents.send('sniff:state', payload);
+    safeSend(this.win, 'sniff:state', payload);
   }
 
   /** 切标签 / 页面变动时让 renderer 拿到最新一份（不必等网络事件） */

@@ -47,25 +47,35 @@ class Discovery {
     if (this.browser) return;
     this.bonjour = this.bonjour || new Bonjour();
     this.browser = this.bonjour.find({ type: SERVICE_TYPE });
+    // 收到广播是异步回调：这里抛出去就是 bonjour 内部未捕获异常（整个主进程陪葬），
+    // 所以一条设备记录坏了只丢这一条，别的照常
     this.browser.on('up', (svc) => {
-      if (!svc.port || !svc.addresses?.length) return;
-      const host = svc.addresses.find((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a)) || svc.host;
-      const key = svc.fqdn || svc.name;
-      this.peers.set(key, {
-        key,
-        name: svc.name,
-        host,
-        port: svc.port,
-        lastSeen: Date.now(),
-      });
-      this.log(`发现设备：${svc.name} @ ${host}:${svc.port}`);
-      this.onPeersChanged?.(this.listPeers());
+      try {
+        if (!svc.port || !svc.addresses?.length) return;
+        const host = svc.addresses.find((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a)) || svc.host;
+        const key = svc.fqdn || svc.name;
+        this.peers.set(key, {
+          key,
+          name: svc.name || host,
+          host,
+          port: svc.port,
+          lastSeen: Date.now(),
+        });
+        this.log(`发现设备：${svc.name} @ ${host}:${svc.port}`);
+        this.onPeersChanged?.(this.listPeers());
+      } catch (e) {
+        console.warn('[discovery] 设备记录处理失败（忽略该条）:', e && e.message);
+      }
     });
     this.browser.on('down', (svc) => {
-      const key = svc.fqdn || svc.name;
-      if (this.peers.delete(key)) {
-        this.log(`设备离线：${svc.name}`);
-        this.onPeersChanged?.(this.listPeers());
+      try {
+        const key = svc.fqdn || svc.name;
+        if (this.peers.delete(key)) {
+          this.log(`设备离线：${svc.name}`);
+          this.onPeersChanged?.(this.listPeers());
+        }
+      } catch (e) {
+        console.warn('[discovery] 设备离线处理失败（忽略）:', e && e.message);
       }
     });
   }
@@ -76,11 +86,13 @@ class Discovery {
       this.browser = null;
     }
     this.peers.clear();
-    this.onPeersChanged?.([]);
+    try {
+      this.onPeersChanged?.([]);
+    } catch (_) { /* 通知失败不影响已停的浏览器 */ }
   }
 
   listPeers() {
-    return [...this.peers.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return [...this.peers.values()].sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
   }
 
   destroy() {

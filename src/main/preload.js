@@ -8,7 +8,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('jb', {
   invoke: (channel, payload) => {
     const allowed = [
-      'app:info', 'app:openExternal',
+      'app:info', 'app:openExternal', 'app:openLog',
       'chrome:layout', 'win:minimize', 'win:maximize',
       'tabs:action', 'tabs:get',
       'space:get', 'space:switch', 'space:lockStatus', 'space:setPin', 'space:removePin', 'space:setHello',

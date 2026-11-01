@@ -11,6 +11,7 @@ const { parseMetadata } = require('./userscripts/engine');
 const browserdata = require('./importers/browserdata');
 const { SPACE_LABELS, SPACE_PRIVATE, normalizeSpace } = require('./store');
 const vault = require('./sync/vault');
+const { safeSend, reportError, getLogPath } = require('./diag');
 
 function registerIpc(ctx) {
   const { win, store, tabManager, sync, adblock, downloads, userscripts, secureStore, dark, spaceLock, media } = ctx;
@@ -19,6 +20,8 @@ function registerIpc(ctx) {
   const activeWeb = () => (active()?.view ? active().view.webContents : null);
   /** 当前空间：历史/书签/密码/标签都按它分库 */
   const space = () => tabManager.space;
+  /** 往界面推东西只走这一句：窗口正在销毁时裸 send 会抛，而抛出点在事件回调里最难查 */
+  const push = (channel, payload) => safeSend(win, channel, payload);
 
   /** ===== 应用 / 标签 ===== */
 
@@ -28,7 +31,20 @@ function registerIpc(ctx) {
     chrome: process.versions.chrome,
     deviceName: sync.deviceName(),
     platform: process.platform,
+    logPath: getLogPath() || '',
   }));
+
+  /** 打开主进程日志：出错了要能自己把过程看出来，不该只让用户复述现象 */
+  ipcMain.handle('app:openLog', () => {
+    const p = getLogPath();
+    if (!p) return { ok: false, error: '日志文件没能建出来（磁盘或权限问题）' };
+    try {
+      require('electron').shell.openPath(p);
+      return { ok: true, path: p };
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  });
 
   ipcMain.handle('app:openExternal', (_, url) => {
     if (/^https?:/i.test(url)) shell.openExternal(url);
@@ -49,7 +65,8 @@ function registerIpc(ctx) {
     return { activeId: tabManager.activeId };
   });
 
-  ipcMain.handle('tabs:action', (_, { cmd, id, ...rest }) => {    const tabId = id ?? tabManager.activeId;
+  ipcMain.handle('tabs:action', (_, { cmd, id, ...rest }) => {
+    const tabId = id ?? tabManager.activeId;
     switch (cmd) {
       case 'new': return tabManager.createTab(rest).id;
       case 'newIncognito': return tabManager.createTab({ incognito: true }).id;
@@ -292,13 +309,13 @@ function registerIpc(ctx) {
     if (key === 'mediaSniffing') {
       // 关掉就把已经嗅到的清单清空，顶栏徽标跟着归零
       if (value === false) media.clearAll();
-      win.webContents.send('sniff:state', sniffView());
+      push('sniff:state', sniffView());
     }
     if (key === 'forceDarkPages' || key === 'themeMode') {
       // 网页侧深色重算（关就撤样式，开就重新判定）
       for (const t of tabManager.tabs) if (t.view) dark.evaluate(t.view.webContents, true);
     }
-    win.webContents.send('theme:changed', {
+    push('theme:changed', {
       mode: store.settings.data.themeMode,
       variant: store.settings.data.darkThemeVariant,
       shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
@@ -308,7 +325,13 @@ function registerIpc(ctx) {
 
   /** 网页 document-start 取强制深色配置（gm-preload 同步调用） */
   ipcMain.on('jb:early-dark', (event, payload) => {
-    event.returnValue = dark.earlyConfig(payload || {});
+    // sendSync 在等一个答复：这里抛了而不给 returnValue，页面那一侧的 document-start 就一直挂着
+    try {
+      event.returnValue = dark.earlyConfig(payload || {});
+    } catch (e) {
+      reportError('jb:early-dark', e);
+      event.returnValue = { dark: false, topFrame: false, styleId: '', css: '' };
+    }
   });
 
   /** ===== 同步 ===== */
@@ -405,19 +428,35 @@ function registerIpc(ctx) {
 
   /** ===== GM 桥（preload sendSync + invoke） ===== */
 
-  ipcMain.on('gm:page-config', (event, payload) => userscripts.onPageConfig(event, payload || {}));
-  ipcMain.handle('gm:call', (event, payload) => userscripts.onGmCall({
-    store,
-    tabManager,
-    clipboard,
-    Notification: require('electron').Notification,
-    win,
-  }, event, payload || {}));
+  ipcMain.on('gm:page-config', (event, payload) => {
+    // 同样是 sendSync：抛了不给 returnValue，页面世界的 document-start 会一直等，站点白屏到底
+    try {
+      userscripts.onPageConfig(event, payload || {});
+    } catch (e) {
+      reportError('gm:page-config', e);
+      event.returnValue = { token: '', scripts: [] };
+    }
+  });
+  ipcMain.handle('gm:call', async (event, payload) => {
+    try {
+      return await userscripts.onGmCall({
+        store,
+        tabManager,
+        clipboard,
+        Notification: require('electron').Notification,
+        win,
+      }, event, payload || {});
+    } catch (e) {
+      // 抛回渲染侧由脚本自己 catch，但主进程这一侧要留痕，否则「脚本没生效」只能靠猜
+      reportError(`gm:call ${payload?.api || '?'}`, e);
+      throw e;
+    }
+  });
 
   /** ===== 密码填充菜单外的主线程命令（web 快捷键转发） ===== */
 
-  tabManager.on('command', (cmd) => win.webContents.send('chrome:command', cmd));
-  tabManager.on('find-result', (result) => win.webContents.send('find:result', result));
+  tabManager.on('command', (cmd) => push('chrome:command', cmd));
+  tabManager.on('find-result', (result) => push('find:result', result));
 }
 
 /** 从脚本源码导入：解析元数据 → 入库 */

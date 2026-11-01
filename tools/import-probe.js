@@ -171,8 +171,11 @@ function finish() {
   const logPath = path.join(OUT, 'electron.log');
   const logFile = fs.openSync(logPath, 'w');
 
+  // 从 Electron 壳里（比如本 CLI）起探针会继承 ELECTRON_RUN_AS_NODE=1，
+  // 那时 electron.exe 退化成纯 Node，主进程第一行 requestSingleInstanceLock 就撞死
+  const { ELECTRON_RUN_AS_NODE, ...spawnEnv } = process.env;
   child = spawn(require('electron'), [PROJECT, `--remote-debugging-port=${CDP_PORT}`, `--user-data-dir=${sandbox}`], {
-    cwd: PROJECT, stdio: ['ignore', logFile, logFile],
+    cwd: PROJECT, stdio: ['ignore', logFile, logFile], env: spawnEnv,
   });
   child.on('exit', (code) => { childExit = code; });
 

@@ -532,6 +532,38 @@ function toast(msg, isErr = false) {
   setTimeout(() => t.remove(), 2600);
 }
 
+/** 常驻一条：界面已经起不来的时候，2.6 秒就消失的浮条等于没说 */
+function stickyError(msg) {
+  $('#toast-box').appendChild(el('div', 'toast err', esc(msg)));
+}
+
+/** ===== 错误可见 ===== */
+
+/**
+ * 渲染层的异常和没人接的 IPC rejection 过去只留在 DevTools 里，用户看到的现象是「点了没反应」。
+ * 这里统一换成一行红字：先说清是哪条通道失败，再给出日志入口。
+ */
+let lastErrorShownAt = 0;
+function showError(msg) {
+  const now = Date.now();
+  // 一次失败常连着抛好几条（同一个 invoke 的整条 then 链），1.2 秒内只留最前面那条
+  if (now - lastErrorShownAt < 1200) return;
+  lastErrorShownAt = now;
+  toast(msg, true);
+}
+
+window.addEventListener('unhandledrejection', (e) => {
+  console.error('[ui] 未处理的异步失败:', e.reason);
+  showError(`操作失败：${(e.reason && e.reason.message) || e.reason || '未知原因'}`);
+});
+
+window.addEventListener('error', (e) => {
+  // 资源加载失败（图标/字体）没有 message，也不是用户能处理的，别拿去占一条浮条
+  if (!e.message) return;
+  console.error('[ui] 界面脚本异常:', e.message, e.filename, e.lineno);
+  showError(`界面脚本异常：${e.message}`);
+});
+
 /** ===== 内部页路由 ===== */
 
 function openInternal(name) {
@@ -1613,6 +1645,30 @@ function renderAboutPage(page) {
       <li>主空间 / 独立空间：Cookie、站点数据、历史、书签、密码各一份，脚本与过滤规则共用（同 Android 版）</li>
       <li>深色主题为默认值，浅色网页会自动反相成深色（设置 → 外观 → 网页强制深色）</li>
     </ul>`));
+
+  // 出问题时第一件想要的是「过程记录在哪」，所以路径和入口都摆在这页
+  const logPath = state.appInfo?.logPath || '';
+  const diag = el('div', 'card');
+  diag.appendChild(el('p', '', '<b>诊断</b>'));
+  diag.appendChild(el('p', 'muted', logPath
+    ? `主进程日志（启动、报错、崩溃恢复都写在这一份里）：<br><span style="word-break:break-all">${esc(logPath)}</span>`
+    : '主进程日志没能建出来（磁盘或权限问题），报错只在控制台输出。'));
+  const row = el('div', 'row');
+  const openLog = el('button', 'btn ghost', '打开日志');
+  openLog.onclick = async () => {
+    openLog.disabled = true;
+    try {
+      const r = await jbi.invoke('app:openLog', {});
+      if (r && r.ok === false) toast(r.error || '日志没能打开', true);
+    } catch (e) {
+      toast(`打开日志失败：${e.message}`, true);
+    } finally {
+      openLog.disabled = false;
+    }
+  };
+  row.appendChild(openLog);
+  diag.appendChild(row);
+  page.appendChild(diag);
 }
 
 /** ===== 数据刷新 ===== */
@@ -1702,6 +1758,8 @@ jbi.on('chrome:command', (cmd) => {
   if (cmd === 'find') openFind();
   if (cmd === 'bookmark') toggleBookmark();
   if (cmd === 'devtools-blocked') toast('这个标签占着调试器（设置里关了「启用 JavaScript」），要用开发者工具先把 JavaScript 打开');
+  if (cmd === 'page-unresponsive') toast('这个页面长时间没响应：可以点刷新，或等它自己缓过来');
+  if (cmd === 'main-error') toast('主进程处理出错（详情已写日志，关于页可打开）', true);
 });
 
 document.addEventListener('keydown', (e) => {
@@ -1745,4 +1803,8 @@ $('#wc-close').onclick = () => window.close();
   jbi.invoke('space:lockStatus', {}).then((lock) => { state.spaceLock = lock; applySpace(); }).catch(() => { /* 拿不到就照常输 PIN */ });
   await refreshData();
   reportLayout();
-})();
+})().catch((e) => {
+  // 首屏数据取不到时界面是死的，光靠 console 没人看得见
+  console.error('[ui] 启动失败:', e);
+  stickyError(`界面启动失败：${(e && e.message) || e}。重启应用试试；过程记录在「关于」页能打开的主进程日志里`);
+});

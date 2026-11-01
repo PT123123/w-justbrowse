@@ -213,6 +213,31 @@ function startSite() {
 
 /** ===== 最小 CDP 客户端 ===== */
 
+/**
+ * 把被测窗口置顶。
+ * 别的程序整个盖住它时，Windows 的遮挡判定会让 Chromium 把整窗的页面当成看不见：停止出帧、
+ * rAF 掉到 0，而 CDP 的 Page.captureScreenshot 不是截到空图而是**永远不回包**（本机实测 30 秒无回包）。
+ * 门里所有像素取证都靠这一手保证现场；截图超时也会再置顶一次重截，第二次仍不成才算失败。
+ */
+let raiseCount = 0;
+function raiseAppWindow(why) {
+  if (!child || child.killed) return `没窗口可置顶（${why}）`;
+  raiseCount += 1;
+  try {
+    return execFileSync('powershell.exe', ['-NoProfile', '-Command', `
+      $sig = '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);'
+      $t = Add-Type -MemberDefinition $sig -Name U32s -Namespace JBSmoke -PassThru
+      $h = (Get-Process -Id ${child.pid}).MainWindowHandle
+      if ($h -eq [IntPtr]::Zero) { Write-Output 'no-main-window'; exit }
+      # HWND_TOPMOST=-1；SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE|SWP_SHOWWINDOW = 0x1|0x2|0x10|0x40
+      [void][JBSmoke.U32s]::SetWindowPos($h, [IntPtr](-1), 0, 0, 0, 0, 0x53)
+      Write-Output ('topmost ' + $h)
+    `], { encoding: 'utf8' }).trim().split(/\r?\n/).pop();
+  } catch (e) {
+    return `置顶失败（${why}）：${e.message}`;
+  }
+}
+
 class CdpSession {
   constructor(ws) {
     this.ws = ws;
@@ -226,6 +251,14 @@ class CdpSession {
         msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
       }
     });
+    // 被测的那一头没了就当场把每条在等的命令判死：留在 pending 里等一个永远不来的回包，
+    // 只会让门看起来「卡住」，看不出来是应用退了还是夹具坏了
+    const failAll = (why) => {
+      for (const [, p] of this.pending) p.reject(new Error(`CDP 连接已断（${why}）—— 被冒烟的那个 electron 不在了`));
+      this.pending.clear();
+    };
+    ws.addEventListener('close', () => failAll('close'));
+    ws.addEventListener('error', () => failAll('error'));
   }
 
   static async open(webSocketUrl) {
@@ -237,10 +270,25 @@ class CdpSession {
     return new CdpSession(ws);
   }
 
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = 30000) {
     const id = this.nextId++;
-    this.ws.send(JSON.stringify({ id, method, params }));
-    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP ${method} 在 ${timeoutMs}ms 内没回包（对面没答话，不等于断言失败）`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (e) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(e);
+      }
+    });
   }
 
   async evaluate(expression) {
@@ -249,14 +297,26 @@ class CdpSession {
     return r.result.value;
   }
 
+  /** 截图统一走这一条：超时先重新置顶再试一次，第二次仍不成才把失败抛出去 */
+  async capture(params) {
+    try {
+      return await this.send('Page.captureScreenshot', params);
+    } catch (e) {
+      console.log(`[smoke] 截图没回包（${e.message}）—— 重新置顶窗口再试一次`);
+      console.log('[smoke] 置顶:', raiseAppWindow('截图超时后重试'));
+      await new Promise((r) => setTimeout(r, 600));
+      return await this.send('Page.captureScreenshot', params);
+    }
+  }
+
   async screenshot(file) {
-    const { data } = await this.send('Page.captureScreenshot', { format: 'png' });
+    const { data } = await this.capture({ format: 'png' });
     fs.writeFileSync(file, Buffer.from(data, 'base64'));
   }
 
   /** 只截界面里那一小块（clip 用 CSS 像素）：封面这类「图上一个小方块」的判定要能单独量到颜色 */
   async screenshotClip(file, clip) {
-    const { data } = await this.send('Page.captureScreenshot', {
+    const { data } = await this.capture({
       format: 'png',
       clip: { x: clip.x, y: clip.y, width: clip.width, height: clip.height, scale: 1 },
     });
@@ -399,6 +459,11 @@ function stopApp() {
 const rendererErrors = (logPath) => fs.readFileSync(logPath, 'utf8')
   .split(/\r?\n/).filter((l) => l.startsWith('[renderer:'));
 
+/** 读一份可能还没被写出来的文件：取证轮询里「还没有」不是错误，不能让它抛出去把整轮带走 */
+function readAny(file) {
+  try { return fs.readFileSync(file, 'utf8'); } catch (_) { return ''; }
+}
+
 /**
  * 走 PowerShell 读写系统剪贴板 —— 这是被测应用之外的通道，
  * 「复制」这条动作的成与不成由操作系统说了算，不让主进程自己点头。
@@ -529,6 +594,22 @@ async function main() {
   check('同源同端口的对照请求能通（证明网络没坏）', mainProbe.ok === 'loaded' && mainProbe.notad === 'loaded', { ok: mainProbe.ok, notad: mainProbe.notad });
   checkControl('命中规则的那一条被拦下（这条同时证明驱动的是本轮实例：规则里写的是本轮那个随机端口）',
     mainProbe.ad === 'blocked', { ad: mainProbe.ad, stats: await host.bridge('adblock:stats') });
+  /** ===== 出帧门：像素取证之前先证明「这一页真的在画」 ===== */
+  // 这一条是钉回归用的：前台标签曾经在 Chromium 那边一直是 hidden（视图以 0×0 挂进窗口后
+  // 可见位再没被纠正过），于是动画、播放器、脚本定时器全按后台节流，截图也不是空图而是永不回包。
+  console.log('[smoke] 置顶被测窗口:', raiseAppWindow('开局'));
+  await sleep(400);
+  const rafIn = (sess) => sess.evaluate(`new Promise((res) => { let n = 0; const t0 = performance.now();
+    const tick = () => { n++; if (performance.now() - t0 < 1000) requestAnimationFrame(tick); else res(n); };
+    requestAnimationFrame(tick); setTimeout(() => res(-1), 6000); })`);
+  const frameGate = {
+    vis: await mainArm.sess.evaluate('document.visibilityState'),
+    raf: await rafIn(mainArm.sess),
+    uiRaf: await rafIn(host),
+    raised: raiseCount,
+  };
+  checkControl('前台标签真的在出帧（visibilityState=visible，一秒里 rAF 回调 20 次以上）',
+    frameGate.vis === 'visible' && Number(frameGate.raf) > 20, frameGate);
   check('白底页被强制反相', !!(await darkStyleInfo(mainArm.sess)), await darkStyleInfo(mainArm.sess));
   check('反相样式来自 document-start 早期注入', (await darkStyleInfo(mainArm.sess))?.early === true, await darkStyleInfo(mainArm.sess));
   check('油猴脚本在主空间生效', await mainArm.sess.evaluate('!!document.getElementById("gm-ran")'));
@@ -1135,9 +1216,109 @@ async function main() {
     dirRow.text.includes(DL_DIR) && dirRow.hasReset === true, dirRow.text.slice(0, 160));
   await host.screenshot(path.join(OUT, 'chrome-settings.png'));
 
+  /** ===== 稳定性：日志落盘 / 页面进程崩了不带走整个浏览器 ===== */
+
+  const diagLog = path.join(sandbox, 'logs', 'main.log');
+  const appInfo = await host.bridge('app:info');
+  checkControl('主进程日志落在本轮沙箱的 userData 里（打包后没有控制台，这是唯一的现场）',
+    appInfo.logPath === diagLog && fs.existsSync(diagLog), { fromApp: appInfo.logPath, want: diagLog });
+  // [control] 必须是本轮写出来的那一份：上一轮的残留会让下面每条都假绿
+  const bootLine = await waitUntil(() => (readAny(diagLog).includes('[diag] ===== 启动') ? true : null), 10000, '日志里的本轮启动行').catch(() => false);
+  check('日志里有本轮启动的落笔（版本号 + electron 版本）', bootLine === true, { size: fs.existsSync(diagLog) ? fs.statSync(diagLog).size : 0 });
+  await host.evaluate(`openInternal('about'); 'opened'`);
+  await waitUntil(() => host.evaluate('/诊断/.test(document.querySelector(".page")?.textContent || "") ? true : null'), 15000, '关于页的诊断卡片').catch(() => null);
+  const aboutDiag = await host.evaluate(`(() => { const t = [...document.querySelectorAll('.page .card')].map((c) => c.textContent).join(' ');
+    return { hasLogPath: t.includes(${JSON.stringify(diagLog)}), hasOpenBtn: /打开日志/.test(t) }; })()`);
+  check('关于页把日志路径写在脸上并给出「打开日志」的入口', aboutDiag.hasLogPath === true && aboutDiag.hasOpenBtn === true, aboutDiag);
+
+  // 一个网页把自己作崩了（CDP 的 Page.crash 是真的把渲染进程带走，不是模拟）
+  const crashArm = await openWebTab(host, { url: `http://127.0.0.1:${PORT}/go?arm=crash1`, marker: 'arm=crash1' });
+  const keepArm = await openWebTab(host, { url: `http://127.0.0.1:${PORT}/go?arm=keep1`, marker: 'arm=keep1' });
+  const crashTabId = await host.evaluate(`state.tabs.find((t) => t.url.includes('arm=crash1'))?.id ?? null`);
+  checkControl('崩之前两个标签都在跑（崩掉的那一个后面要单独认领）',
+    /arm=crash1/.test(await crashArm.sess.evaluate('location.href')) && /arm=keep1/.test(await keepArm.sess.evaluate('location.href')) && !!crashTabId,
+    { crashTabId });
+  const logBytesBeforeCrash = fs.existsSync(diagLog) ? fs.statSync(diagLog).size : 0;
+  crashArm.sess.send('Page.crash').catch(() => {}); // 渲染进程没了，这条命令一般拿不到回包
+
+  const goneLogged = await waitUntil(() => (/页面进程退出 reason=crashed/.test(readAny(diagLog)) ? true : null), 20000, '主进程记下页面进程退出').catch(() => false);
+  check('页面进程崩了：主进程把原因写进日志，进程还活着', goneLogged === true,
+    { grew: (fs.existsSync(diagLog) ? fs.statSync(diagLog).size : 0) - logBytesBeforeCrash });
+  const errPage = await waitUntil(async () => {
+    const t = (await listTargets()).find((x) => x.type === 'page' && x.url.startsWith('data:text/html'));
+    if (!t) return null;
+    try { return decodeURIComponent(t.url).includes('页面进程异常退出') ? t : null; } catch (_) { return null; }
+  }, 20000, '崩掉那一页换成错误页').catch(() => null);
+  check('崩掉的那一页换成带「重新加载」的错误页，不是白屏定格', !!errPage, errPage && errPage.url.slice(0, 80));
+
+  // 唯一的现场：崩的是一个标签，别的标签与界面都该照常
+  const keepStillWorks = await keepArm.sess.evaluate('1 + 1').catch(() => null);
+  checkControl('一个标签崩完，另一个标签照常执行脚本（炸了整个浏览器这里就是 null）', keepStillWorks === 2, { keepStillWorks });
+  check('崩完之后 chrome UI 的桥还能用（主进程没跟着退）', await host.evaluate('typeof jbi === "object" ? true : null') === true);
+  const tabsResp = await host.bridge('tabs:get').catch(() => null);
+  check('崩完之后主进程还能答 IPC（一个标签的死活不能让整条桥哑掉）', !!tabsResp && 'activeId' in tabsResp, tabsResp);
+  // 错误页是一张 data: 文档：它要是冒充了标签地址，地址栏会挂一长串 HTML，重启恢复出来的也是这张页面
+  const crashedTabUrl = await host.evaluate(`state.tabs.find((t) => t.id === ${crashTabId})?.url ?? null`);
+  check('崩掉的标签在界面里仍记着原本的地址（data: 错误页不冒充）',
+    /arm=crash1/.test(String(crashedTabUrl)), crashedTabUrl);
+
+  // 用户点「重新加载」时看的就是这一页：后台标签的视图没挂进窗口，Chromium 不一定替它提交导航，
+  // 所以先把崩掉的标签切到前台（不切的话量到的是「后台标签没提交」，不是「出路走不通」）
+  await host.bridge('tabs:action', { cmd: 'activate', id: crashTabId });
+  checkControl('崩掉的标签切到了前台（重新加载这一步要落在看得见的这一页上）',
+    (await host.bridge('tabs:get').catch(() => null))?.activeId === crashTabId, { crashTabId });
+
+  await host.bridge('tabs:action', { cmd: 'reload', id: crashTabId });
+  const revived = await waitUntil(async () => {
+    // 必须认「http 开头且带这个臂名」：错误页那串 data: URL 里也含臂名（编码后是 %3D，这里用 /^http/ 卡死）
+    const t = (await listTargets()).find((x) => x.type === 'page' && /^https?:/.test(x.url) && x.url.includes('arm=crash1'));
+    if (!t) return null;
+    const s = await CdpSession.open(t.webSocketDebuggerUrl).catch(() => null);
+    if (!s) return null;
+    const href = await s.evaluate('location.href').catch(() => null);
+    if (!/arm=crash1/.test(String(href))) { s.close(); return null; }
+    return s;
+  }, 25000, '崩掉的标签重新装载').catch(() => null);
+  check('崩掉的标签点「重新加载」装得回来（同一条错误页上的出路真的走得通）', !!revived, { crashTabId });
+  // 装回来还得待得住：崩掉之后 Chromium 自己会再重试两趟（实测崩后 +1.4s、+2.3s 各一次进程退出），
+  // 那一趟的瞬时提交也能让上面这条绿 —— 所以隔 3 秒回读同一个文档，看它是不是真的停在原地址上
+  await sleep(3000);
+  const heldHref = await revived?.evaluate('location.href').catch(() => null);
+  check('装回来的这一页 3 秒后还在原地址（崩溃收尾时闪过的那一趟不算）',
+    /arm=crash1/.test(String(heldHref)), { heldHref });
+  const recoverLog = readAny(diagLog).split(/\r?\n/).filter((l) => /从错误页重走原地址|没走通/.test(l));
+  check('恢复这一步在日志里留了痕（第几趟、有没有被顶掉都看得见）', recoverLog.length > 0, recoverLog.slice(-3));
+  revived?.close();
+
   novidTab.sess.close(); sniffTab.sess.close(); sn2.sess.close(); sn3.sess.close();
   const phase1Errors = rendererErrors(logPath);
   check('chrome UI 无渲染层报错', phase1Errors.length === 0, phase1Errors.slice(0, 3));
+
+  /** ===== 界面自己的进程崩了：定格的那一帧必须能自己重开 ===== */
+  const uiMark = `smoke-ui-${Date.now()}`;
+  await host.evaluate(`window.__jbSmokeMark = ${JSON.stringify(uiMark)}; 'set'`);
+  host.send('Page.crash').catch(() => {});
+  const uiBack = await waitUntil(async () => {
+    const t = (await listTargets()).find((x) => x.url.includes('index.html'));
+    if (!t) return null;
+    const s = await CdpSession.open(t.webSocketDebuggerUrl).catch(() => null);
+    if (!s) return null;
+    // 重开之后文档是新的：崩之前埋的标记一定不在；同一个文档里它一定还在
+    const v = await s.evaluate('typeof jbi === "object" ? (window.__jbSmokeMark || "GONE") : "NOBRIDGE"').catch(() => null);
+    if (v === 'GONE') return s;
+    s.close();
+    return null;
+  }, 30000, '界面进程崩后自动重开').catch(() => null);
+  check('chrome UI 进程崩了自己重开并接回桥（界面定格时唯一能自己活过来的路子）', !!uiBack, { uiMark });
+  const tabsAfterUiCrash = uiBack
+    ? await uiBack.evaluate('Array.isArray(state.tabs) ? "tabs=" + state.tabs.length : "not-tabs"').catch((e) => 'read-fail:' + e.message)
+    : 'no-session';
+  checkControl('重开后的界面是真的：能读回标签状态（不是只换了个空文档）',
+    /^tabs=\d+$/.test(String(tabsAfterUiCrash)), tabsAfterUiCrash);
+  const uiCrashLogged = /界面进程退出 reason=crashed/.test(readAny(diagLog));
+  check('界面重开这件事在日志里留了痕（现场能对着时间线看）', uiCrashLogged === true);
+
+  uiBack?.close();
   host.close();
   await stopApp();
 
@@ -1221,6 +1402,13 @@ async function coldStartPhase(PORT) {
     ],
   }, null, 1), 'utf8');
 
+  // 稳定性：书签主文件坏在磁盘上（写一半断电那种），冷启动得用上一份 .bak 起来，而不是当成「这台机器上没书签」
+  const FROM_BAK_URL = `http://127.0.0.1:${PORT}/go?arm=frombak`;
+  fs.writeFileSync(path.join(dir, 'bookmarks.json'), '{"items":[{"id":"half","tit', 'utf8');
+  fs.writeFileSync(path.join(dir, 'bookmarks.json.bak'), JSON.stringify({
+    items: [{ id: 'frombak', title: '从备份回来的书签', url: FROM_BAK_URL, folder: null, faviconUrl: null, createdAt: 100, updatedAt: 100 }],
+  }, null, 1), 'utf8');
+
   const { host, logPath } = await launch(dir, 'electron-coldstart.log');
   // 后台标签没有 CDP 页面目标，「加载过没有」只能看它自己落的分库历史。
   // 独立空间那一份现在是密文，直接 grep 原文件永远「干净」—— 取证必须用同一把登录钥匙解开再读，
@@ -1269,6 +1457,34 @@ async function coldStartPhase(PORT) {
 
   const tabsFile = JSON.parse(fs.readFileSync(path.join(dir, 'open-tabs.json'), 'utf8'));
   check('待恢复的条目没被这次写入抹掉', tabsFile.items.some((i) => i.space === 'PRIVATE' && /arm=coldpriv/.test(i.url)), tabsFile.items);
+
+  /** ===== 稳定性：坏文件在冷启动里自愈（真环境，不是 Node 侧模拟） ===== */
+  // 坏的是主空间那份明文库，而上面为了验 PIN 停在独立空间 —— 书签的读写都跟着当前空间走，
+  // 不切回去量到的就是 bookmarks-private.json，那条「归零了」的红是夹具的错，不是应用的
+  await host.bridge('space:switch', { target: 'MAIN' });
+  checkControl('切回主空间再量自愈（书签读写跟着当前空间，这条得先自证站在哪一份库上）',
+    (await host.bridge('space:get').catch(() => null))?.space === 'MAIN');
+  const healedIn = await waitUntil(async () => {
+    const list = await host.bridge('bookmarks:list').catch(() => null);
+    return list && list.some((b) => b.id === 'frombak') ? true : null;
+  }, 15000, '坏掉的书签文件从 .bak 恢复').catch(() => false);
+  check('主文件坏在磁盘上：冷启动用上一份 .bak 起来，一条书签都没归零', healedIn === true);
+  const quarantined = fs.readdirSync(dir).filter((f) => f.startsWith('bookmarks.json.corrupt-'));
+  check('坏掉那一份挪成 .corrupt 留档，不是就地删掉', quarantined.length === 1, quarantined);
+  const healLog = readAny(logPath).split(/\r?\n/).filter((l) => /不是合法 JSON|\.bak 恢复/.test(l));
+  check('自愈这件事在日志里看得见（现场能对着时间线看）',
+    healLog.some((l) => /不是合法 JSON/.test(l)) && healLog.some((l) => /\.bak 恢复/.test(l)), healLog);
+  // [control] 只读不写的自愈等于没救回来：新加的一条要和备份里那条同时活着
+  await host.bridge('bookmarks:add', { url: `http://127.0.0.1:${PORT}/go?arm=afterheal`, title: '自愈后新加的' });
+  const wroteAfterHeal = await waitUntil(() => (readAny(path.join(dir, 'bookmarks.json')).includes('afterheal') ? true : null),
+    15000, '自愈之后还能写').catch(() => false);
+  let bmAfterHeal = { items: [] };
+  try { bmAfterHeal = JSON.parse(readAny(path.join(dir, 'bookmarks.json'))); } catch (_) { /* 由下面的断言报出来 */ }
+  check('自愈后照常可写：新加的一条落盘了', wroteAfterHeal === true, { file: path.join(dir, 'bookmarks.json') });
+  check('库里同时有备份回来的那条和这轮新加的那条',
+    bmAfterHeal.items.some((b) => b.id === 'frombak') && bmAfterHeal.items.some((b) => /arm=afterheal/.test(b.url)),
+    bmAfterHeal.items.map((b) => b.id));
+
   const coldErrors = rendererErrors(logPath);
   check('冷启动这轮 chrome UI 无渲染层报错', coldErrors.length === 0, coldErrors.slice(0, 3));
 

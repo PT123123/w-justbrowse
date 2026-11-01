@@ -17,6 +17,7 @@ const { WebContentsView, Menu, MenuItem, app, session: electronSession } = requi
 const { EventEmitter } = require('events');
 
 const { SPACE_MAIN, SPACE_PRIVATE, SPACE_LABELS, normalizeSpace } = require('./store');
+const { guardWebRequest, safeSend, reportError } = require('./diag');
 
 const HOME_URL = 'jb://home';
 const INTERNAL_PREFIX = 'jb://';
@@ -62,37 +63,48 @@ class TabManager extends EventEmitter {
     const ua = sess.getUserAgent().replace(/\s?Electron\/[\d.]+/g, '');
     sess.setUserAgent(ua);
 
-    // 唯一的 onBeforeRequest：广告拦截 + 图片开关合并处理
-    sess.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
-      if (this.adblock.enabled && this.adblock.intercept(details)) {
-        return callback({ cancel: true });
-      }
-      if (!this.store.settings.data.loadImages && details.resourceType === 'image') {
-        return callback({ cancel: true });
-      }
-      callback({});
-    });
+    // 三条钩子全部过 guardWebRequest：这些回调里抛一个异常，Chromium 就永远等不到答复，
+    // 用户看到的是「这个页面转圈转到超时」——比拦截逻辑本身出错难查十倍
+    sess.webRequest.onBeforeRequest(
+      { urls: ['http://*/*', 'https://*/*'] },
+      guardWebRequest('before-request', (details, reply) => {
+        if (this.adblock.enabled && this.adblock.intercept(details)) return reply({ cancel: true });
+        if (!this.store.settings.data.loadImages && details.resourceType === 'image') return reply({ cancel: true });
+        reply({});
+      })
+    );
 
     // DNT
-    sess.webRequest.onBeforeSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
-      const headers = details.requestHeaders;
-      if (this.store.settings.data.doNotTrack) headers.DNT = '1';
-      callback({ requestHeaders: headers });
-    });
+    sess.webRequest.onBeforeSendHeaders(
+      { urls: ['http://*/*', 'https://*/*'] },
+      guardWebRequest('before-send-headers', (details, reply) => {
+        const headers = details.requestHeaders;
+        if (this.store.settings.data.doNotTrack) headers.DNT = '1';
+        reply({ requestHeaders: headers });
+      })
+    );
 
     // 视频嗅探（网络层）：只看响应，被广告规则拦掉的不会进清单
-    sess.webRequest.onHeadersReceived({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
-      if (this.media?.enabled) {
-        const tab = this.tabForWebContents(details.webContentsId);
-        if (tab) this.media.observeResponse(details, tab);
-      }
-      callback({});
-    });
+    sess.webRequest.onHeadersReceived(
+      { urls: ['http://*/*', 'https://*/*'] },
+      guardWebRequest('headers-received', (details, reply) => {
+        if (this.media?.enabled) {
+          const tab = this.tabForWebContents(details.webContentsId);
+          if (tab) this.media.observeResponse(details, tab);
+        }
+        reply({});
+      })
+    );
 
     // 权限：默认拒绝（定位/通知等），全屏由 HTML5 API 自理
     sess.setPermissionRequestHandler((wc, permission, callback) => {
       const allowed = ['media', 'clipboard-sanitized-write', 'fullscreen', 'pointerLock'];
-      callback(allowed.includes(permission));
+      // 同样不能抛：这个回调不答复，页面那一侧的权限请求永远挂着
+      try {
+        callback(allowed.includes(permission));
+      } catch (e) {
+        reportError('permission-handler', e);
+      }
     });
   }
 
@@ -148,7 +160,11 @@ class TabManager extends EventEmitter {
         if (jsGate) Promise.race([jsGate, sleep(1200)]).then(load); else load();
       }
       // 只有当前标签才挂进窗口；后台标签等 activate 时再挂，避免一块没布局过的视图盖在页面上
-      if (tab.id === this.activeId) this.win.contentView.addChildView(view);
+      if (tab.id === this.activeId && this.win && !this.win.isDestroyed()) {
+        // 先把尺寸摆好再挂：0×0 挂进去会被当成看不见的页面（见 layoutOne）
+        this.layoutOne(tab);
+        this.win.contentView.addChildView(view);
+      }
     }
     return tab.view;
   }
@@ -187,7 +203,7 @@ class TabManager extends EventEmitter {
     wc.on('did-start-loading', () => { tab.loading = true; this.notify(); });
     wc.on('did-stop-loading', () => {
       tab.loading = false;
-      tab.url = wc.getURL() || tab.url;
+      this.setTabUrl(tab, wc.getURL() || tab.url);
       this.dark.evaluate(wc, true);
       this.persistTabs();
       this.notify();
@@ -196,7 +212,7 @@ class TabManager extends EventEmitter {
       if (this.media?.enabled) this.media.scan(tab).then(() => this.media.pushActive(tab)).catch(() => {});
     });
     wc.on('did-navigate', (_, url) => {
-      tab.url = url;
+      this.setTabUrl(tab, url);
       if (!tab.incognito && /^https?:/i.test(url)) {
         this.store.recordVisit(url, wc.getTitle?.() || url, tab.favicon, tab.space);
       }
@@ -205,7 +221,7 @@ class TabManager extends EventEmitter {
     });
     wc.on('did-navigate-in-page', (_, url, isMainFrame) => {
       if (isMainFrame) {
-        tab.url = url;
+        this.setTabUrl(tab, url);
         this.dark.evaluate(wc, false);
         this.notify();
       }
@@ -251,14 +267,38 @@ class TabManager extends EventEmitter {
       if (input.type === 'keyDown' && this.handleShortcut(input)) event.preventDefault();
     });
     wc.on('audio-state-changed', () => { tab.audible = wc.isCurrentlyAudible(); this.notify(); });
-    wc.on('render-process-gone', (_, details) => {
-      if (details.reason !== 'clean-exit') this.showErrorPage(tab, tab.url, -1, '页面进程异常退出');
+    wc.on('unresponsive', () => {
+      console.warn(`[tabs] 标签 ${tab.id} 无响应（页面脚本把自己绕死了）: ${tab.url}`);
+      safeSend(this.win, 'chrome:command', 'page-unresponsive');
     });
+    wc.on('render-process-gone', (_, details) => {
+      if (details.reason === 'clean-exit') return;
+      // 进程没了但视图还在：把原因写清楚，用户才知道是「网页把自己搞崩了」而不是「浏览器坏了」
+      console.error(`[tabs] 标签 ${tab.id} 页面进程退出 reason=${details.reason} exitCode=${details.exitCode} url=${tab.url}`);
+      this.showErrorPage(tab, tab.url, -1, `页面进程异常退出（${details.reason}），可以点「重新加载」再试`);
+    });
+  }
+
+  /**
+   * 标签地址的唯一落笔处。
+   * 错误页是一张 data: 文档，它不该冒充用户要看的那个地址 —— 地址栏、待恢复标签、
+   * 历史都继续记原本那一条，重启恢复出来的才是网页而不是这张错误页。
+   */
+  setTabUrl(tab, url) {
+    if (!url) return;
+    if (tab.errorUrl && url.startsWith('data:')) return;
+    tab.errorUrl = null;
+    tab.url = url;
   }
 
   showErrorPage(tab, url, code, desc) {
     const wc = this.tabWebContents(tab.id);
     if (!wc) return; // 视图正在销毁时进程死了就别再往它身上推页面
+    // 这一页已经挂着错误页了就不再灌一次：崩掉之后 Chromium 自己还会重试两趟，
+    // 我们再叠一次 loadURL 就成了「崩 → 灌错误页 → 又崩」的循环（实测一个标签连崩 5 次）
+    if (tab.errorUrl === url) return;
+    // 记住「原本要去的地址」：这张错误页是 data: 文档，重新加载要靠它才知道该回哪儿
+    tab.errorUrl = url;
     const html = `<!doctype html><meta charset="utf-8"><body><div><div class="i">🌐</div><h2>无法访问此页面</h2><p class="u">${escapeHtml(url)}</p><p class="e">错误码 ${code}：${escapeHtml(desc || '')}</p><p><a href="${escapeHtml(url)}">重新加载</a></p></div><style>`
       + 'body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#f6f7f9;color:#1f2329;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}'
       + 'div{text-align:center;max-width:440px}.i{font-size:52px}h2{margin:8px 0}.u{color:#646a73;word-break:break-all}.e{color:#98a1b3;font-size:13px}'
@@ -278,8 +318,17 @@ class TabManager extends EventEmitter {
     const tab = this.tabs[idx];
     this.media?.dropTab(id);
     if (tab.view) {
-      tab.view.webContents.close();
-      this.win.contentView.removeChildView(tab.view);
+      // 关标签与退出会撞上同一个窗口：视图可能已经先没了，close/removeChildView 都只能对活着的对象做
+      try {
+        if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
+      } catch (e) {
+        reportError(`closeTab-view-${id}`, e);
+      }
+      try {
+        if (!this.win.isDestroyed()) this.win.contentView.removeChildView(tab.view);
+      } catch (e) {
+        reportError(`closeTab-detach-${id}`, e);
+      }
     }
     this.tabs.splice(idx, 1);
     if (this.activeId === id) {
@@ -298,15 +347,20 @@ class TabManager extends EventEmitter {
     if (!tab) return;
     // 跨空间一律不走这里：空间变更只认 setSpace，而 IPC 里的 space:switch 进独立空间前必过验证
     if (tab.space !== this.space) return;
+    if (!this.win || this.win.isDestroyed()) return; // 窗口没了还挂视图只会抛「Object has been destroyed」
     this.activeId = id;
     this.lastActiveBySpace[tab.space] = id;
     for (const t of this.tabs) {
-      if (t.view) this.win.contentView.removeChildView(t.view);
+      if (t.view) {
+        // 摘掉之前先把可见位落下去，否则后台标签在 Chromium 那边还挂着「可见」
+        try { t.view.setVisible(false); } catch (_) { /* 视图可能已经先没了 */ }
+        this.win.contentView.removeChildView(t.view);
+      }
     }
     if (tab.view) {
+      this.layoutOne(tab); // 先摆尺寸与可见位，再挂进窗口（0×0 挂进去会被当成看不见的页面）
       this.win.contentView.addChildView(tab.view);
-      this.layoutOne(tab);
-      tab.view.webContents.focus();
+      if (!tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
     }
     this.media?.pushActive(tab);
     this.persistTabs();
@@ -401,7 +455,39 @@ class TabManager extends EventEmitter {
 
   goBack(id) { this.tabWebContents(id)?.goBack(); }
   goForward(id) { this.tabWebContents(id)?.goForward(); }
-  reload(id) { this.tabWebContents(id)?.reload(); }
+  reload(id) {
+    const tab = this.tabs.find((t) => t.id === id);
+    const wc = this.tabWebContents(id);
+    if (!wc) return;
+    // 错误页是一张 data: 文档，对它 reload() 只是把这张页面再刷一遍 —— 用户连着按「重新加载」
+    // 看着就是没反应。所以只要还记着原本要去的地址，这一步就改成真的回那个地址。
+    if (tab?.errorUrl) { this.recoverFromError(tab); return; }
+    wc.reload();
+  }
+
+  /**
+   * 从错误页回原地址。
+   * 网页进程崩掉之后 Chromium 自己还会把那一页重试两趟（实测崩后 +1.1 秒、+2.4 秒各再报一次进程退出），
+   * 抢在这段收尾里发 loadURL 会被顶掉（实测 ERR_FAILED(-2) / ERR_ABORTED(-3)），那一页就永远回不来。
+   * 所以发完要认账：没真提交就退一步再来，最多三趟；三趟都不成把现场留在错误页上并写进日志。
+   * tab.errorUrl 不在这里清 —— 地址真的提交时由 setTabUrl 清掉，中途失败得留给下一趟重试。
+   */
+  async recoverFromError(tab) {
+    const target = tab.errorUrl;
+    if (!target) return;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const wc = this.tabWebContents(tab.id);
+      if (!wc) return; // 标签已经关了就别再动
+      try { wc.stop(); } catch (e) { reportError(`stop-before-recover-${tab.id}`, e); }
+      console.log(`[tabs] 标签 ${tab.id} 从错误页重走原地址（第 ${attempt} 趟）：${target}`);
+      const ok = await wc.loadURL(target)
+        .then(() => true)
+        .catch((e) => { console.warn(`[tabs] 标签 ${tab.id} 第 ${attempt} 趟没走通：${e.message}`); return false; });
+      if (ok) return;
+      if (attempt < 3) await sleep(attempt === 1 ? 1200 : 2400);
+    }
+    console.error(`[tabs] 标签 ${tab.id} 重走原地址三趟都没成，停在错误页上：${target}`);
+  }
   stop(id) { this.tabWebContents(id)?.stop(); }
   close() { const t = this.active; if (t) this.closeTab(t.id); }
 
@@ -494,8 +580,8 @@ class TabManager extends EventEmitter {
     if (key === 'f5') { this.reload(t.id); return true; }
     if (ctrl && key === 'f') { this.emit('command', 'find'); return true; }
     if (ctrl && key === 'd') { this.emit('command', 'bookmark'); return true; }
-    if (ctrl && key === '=') { this.setZoom(t.id, (t.view?.webContents.getZoomFactor() || 1) * 1.1); return true; }
-    if (ctrl && key === '-') { this.setZoom(t.id, (t.view?.webContents.getZoomFactor() || 1) / 1.1); return true; }
+    if (ctrl && key === '=') { this.setZoom(t.id, (this.tabWebContents(t.id)?.getZoomFactor() || 1) * 1.1); return true; }
+    if (ctrl && key === '-') { this.setZoom(t.id, (this.tabWebContents(t.id)?.getZoomFactor() || 1) / 1.1); return true; }
     if (ctrl && key === '0') { this.setZoom(t.id, 1); return true; }
     if (ctrl && key === 'tab') { this.cycleTab(1); return true; }
     if (ctrl && shift && key === 'tab') { this.cycleTab(-1); return true; }
@@ -587,11 +673,16 @@ class TabManager extends EventEmitter {
   }
 
   layoutOne(tab) {
-    if (!tab.view) return;
+    if (!tab.view || !this.win || this.win.isDestroyed()) return;
+    if (tab.view.webContents.isDestroyed()) return;
     const [w, h] = this.win.getContentSize();
     const visible = tab.id === this.activeId && !tab.url.startsWith(INTERNAL_PREFIX);
-    if (!visible) return;
+    if (!visible) { tab.view.setVisible(false); return; }
+    // 尺寸与可见位都在这一处一起落：Electron 的视图可见性按「挂进窗口那一刻的 bounds」算，
+    // 0×0 的视图挂进去就被 Chromium 当成看不见的页面，前台标签从此按后台节流
+    // （本机实测：rAF 从界面页的 102 次/秒掉到 0 次/秒，要等一次最小化→恢复才纠正）
     tab.view.setBounds({ x: 0, y: this.chromeHeight, width: w, height: Math.max(0, h - this.chromeHeight) });
+    tab.view.setVisible(true);
   }
 
   layout() {
@@ -632,7 +723,7 @@ class TabManager extends EventEmitter {
       })),
     };
     this.emit('state', state);
-    this.win?.webContents?.send('tabs:state', state);
+    safeSend(this.win, 'tabs:state', state);
     this.emit('active-changed', this.active);
   }
 
@@ -666,11 +757,22 @@ class TabManager extends EventEmitter {
   }
 
   destroy() {
+    // 退出时视图可能已经被窗口销毁带走，逐个包一层：一个没关掉不能拖累后面那些
     for (const t of this.tabs) {
       this.media?.dropTab(t.id);
-      try { t.view?.webContents.close(); } catch (_) { /* noop */ }
+      try {
+        if (t.view && !t.view.webContents.isDestroyed()) t.view.webContents.close();
+      } catch (e) {
+        reportError(`destroy-tab-${t.id}`, e);
+      }
+      try {
+        if (t.view && this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(t.view);
+      } catch (e) {
+        reportError(`detach-tab-${t.id}`, e);
+      }
     }
     this.tabs = [];
+    this.activeId = null;
   }
 }
 

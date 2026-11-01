@@ -7,6 +7,7 @@ const path = require('path');
 const fs = require('fs');
 const { shell, dialog } = require('electron');
 const { JsonStore } = require('./store');
+const { safeSend, sendable, reportError } = require('./diag');
 
 const HISTORY_LIMIT = 200;
 
@@ -20,18 +21,26 @@ class DownloadManager {
 
   /** 由 TabManager.setupSession 注册到持久 session */
   handle(event, item, wc) {
-    const d = this.store.settings.data;
-    if (d.askDownloadLocation) {
-      const savePath = dialog.showSaveDialogSync(this.win, { defaultPath: item.getFilename() });
-      if (!savePath) {
-        item.cancel();
-        return;
+    // 这个监听器抛了就等于「点了下载但什么都没发生」：路径、对话框、任意一步出问题都自己收着
+    try {
+      const d = this.store.settings.data;
+      if (d.askDownloadLocation) {
+        // 窗口正在销毁时 showSaveDialogSync 会抛，那种情况下没什么可问的，直接按设置里的目录落
+        const parent = sendable(this.win) ? this.win : null;
+        const savePath = dialog.showSaveDialogSync(parent, { defaultPath: item.getFilename() });
+        if (!savePath) {
+          item.cancel();
+          return;
+        }
+        item.setSavePath(savePath);
+      } else {
+        item.setSavePath(uniquePath(path.join(defaultDownloadDir(d), item.getFilename())));
       }
-      item.setSavePath(savePath);
-    } else {
-      item.setSavePath(uniquePath(path.join(defaultDownloadDir(d), item.getFilename())));
+      this.track(item);
+    } catch (e) {
+      reportError('will-download', e);
+      try { item.cancel(); } catch (_) { /* 已经不在了 */ }
     }
-    this.track(item);
   }
 
   track(item) {
@@ -50,15 +59,25 @@ class DownloadManager {
     this.pushHistory(rec);
 
     item.on('updated', (_, state) => {
-      rec.received = item.getReceivedBytes();
-      rec.total = item.getTotalBytes();
-      rec.state = state === 'interrupted' ? 'interrupted' : 'progressing';
+      try {
+        rec.received = item.getReceivedBytes();
+        rec.total = item.getTotalBytes();
+        rec.state = state === 'interrupted' ? 'interrupted' : 'progressing';
+      } catch (e) {
+        reportError('download-updated', e);
+        return;
+      }
       this.notify();
     });
     item.once('done', (_, state) => {
-      rec.state = state; // completed / cancelled / interrupted
-      rec.received = item.getReceivedBytes();
-      rec.path = item.getSavePath();
+      try {
+        rec.state = state; // completed / cancelled / interrupted
+        rec.received = item.getReceivedBytes();
+        rec.path = item.getSavePath();
+      } catch (e) {
+        reportError('download-done', e);
+        return;
+      }
       this.notify();
     });
     this.notify();
@@ -83,17 +102,27 @@ class DownloadManager {
 
   open(id) {
     const rec = this.findById(id);
-    if (rec?.path && rec.state === 'completed') shell.openPath(rec.path);
+    if (rec?.path && rec.state === 'completed') shell.openPath(rec.path).catch((e) => reportError('downloads:open', e));
   }
 
   showInFolder(id) {
     const rec = this.findById(id);
-    if (rec?.path) shell.showItemInFolder(rec.path);
+    if (!rec?.path) return;
+    try {
+      shell.showItemInFolder(rec.path);
+    } catch (e) {
+      reportError('downloads:show', e);
+    }
   }
 
   clearFinished() {
     for (const [id, { item }] of this.items) {
-      if (item.getState() !== 'progressing') this.items.delete(id);
+      // 下载项在应用退出/被取消后是个空壳，getState 会抛 —— 抛了就当它已经完事了
+      try {
+        if (item.getState() !== 'progressing') this.items.delete(id);
+      } catch (_) {
+        this.items.delete(id);
+      }
     }
     this.historyStore.data.items = [];
     this.historyStore.saveNow();
@@ -102,7 +131,12 @@ class DownloadManager {
 
   cancel(id) {
     const it = this.items.get(id);
-    if (it) it.item.cancel();
+    if (!it) return;
+    try {
+      it.item.cancel();
+    } catch (e) {
+      reportError('downloads:cancel', e);
+    }
   }
 
   findById(id) {
@@ -112,7 +146,7 @@ class DownloadManager {
   notify() {
     const list = this.list();
     const activeCount = list.filter((r) => r.state === 'progressing').length;
-    this.win?.webContents?.send('downloads:state', { items: list, activeCount });
+    safeSend(this.win, 'downloads:state', { items: list, activeCount });
   }
 }
 
