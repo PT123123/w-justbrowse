@@ -22,12 +22,13 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const crypto = require('crypto');
 
-const { mergeBookmarks, mergeHistory, mergeScripts } = require('../src/main/sync/lww');
-const vault = require('../src/main/sync/vault');
+const { mergeBookmarks, mergeHistory, mergeScripts, mergePasswords } = require('../src/main/sync/lww');
+const cryptoSync = require('../src/main/sync/crypto');
 const { buildSnapshot, applySnapshot } = require('../src/main/sync/snapshot');
-const { DataStore, JsonStore, SPACE_MAIN } = require('../src/main/store');
+const { DataStore, JsonStore, SPACE_MAIN, SPACE_PRIVATE } = require('../src/main/store');
 const { SyncServer } = require('../src/main/sync/server');
 const client = require('../src/main/sync/client');
+const { PeerStore } = require('../src/main/sync/peerstore');
 const { patternToRegExp } = require('../src/main/adblock/engine');
 const { parseMetadata, matchUrl } = require('../src/main/userscripts/engine');
 
@@ -71,12 +72,34 @@ check('书签：远端较新 → 更新本地；本地较新 → 不动', () => 
 
 check('历史：远端较新取 max(visitCount)；本地较新不动', () => {
   const [toLocal] = mergeHistory(
-    [{ id: 'h1', visitedAt: 100, visitCount: 3 }, { id: 'h2', visitedAt: 900, visitCount: 1 }],
-    [{ id: 'h1', visitedAt: 200, visitCount: 7 }, { id: 'h2', visitedAt: 100, visitCount: 99 }]
+    [{ id: 'h1', url: 'https://a.com', visitedAt: 100, visitCount: 3 }, { id: 'h2', url: 'https://b.com', visitedAt: 900, visitCount: 1 }],
+    [{ id: 'h1', url: 'https://a.com', visitedAt: 200, visitCount: 7 }, { id: 'h2', url: 'https://b.com', visitedAt: 100, visitCount: 99 }]
   );
-  assert.deepStrictEqual(toLocal, [{ id: 'h1', visitedAt: 200, visitCount: 7 }]);
-  const [none] = mergeHistory([{ id: 'x', visitedAt: 100, visitCount: 1 }], [{ id: 'x', visitedAt: 50, visitCount: 5 }]);
+  assert.deepStrictEqual(toLocal, [{ id: 'h1', url: 'https://a.com', visitedAt: 200, visitCount: 7 }]);
+  const [none] = mergeHistory([{ id: 'x', url: 'https://x.com', visitedAt: 100, visitCount: 1 }], [{ id: 'x', url: 'https://x.com', visitedAt: 50, visitCount: 5 }]);
   assert.deepStrictEqual(none, []);
+});
+
+check('历史：同 URL 不同 id（两端各访问过）→ 归并到本地 id，不新增重复行', () => {
+  // 手机(id=phone-h) 访问过，PC(id=pc-h) 也访问过且更新
+  const [toLocal] = mergeHistory(
+    [{ id: 'phone-h', url: 'https://same.com', title: '手机看到的标题', visitedAt: 300, visitCount: 2 }],
+    [{ id: 'pc-h', url: 'https://same.com', title: 'PC 看到的标题', visitedAt: 500, visitCount: 1 }]
+  );
+  // 内容取远端（较新），id 保留本地那条 → 按它 upsert 不会出现第二条
+  assert.deepStrictEqual(toLocal, [{ id: 'phone-h', url: 'https://same.com', title: 'PC 看到的标题', visitedAt: 500, visitCount: 2 }]);
+  // 收敛：应用后再合并同一条，不再产生更新
+  const [again] = mergeHistory(
+    [{ id: 'phone-h', url: 'https://same.com', title: 'PC 看到的标题', visitedAt: 500, visitCount: 2 }],
+    [{ id: 'pc-h', url: 'https://same.com', title: 'PC 看到的标题', visitedAt: 500, visitCount: 1 }]
+  );
+  assert.deepStrictEqual(again, []);
+  // 反向：本地较新时不更新（对端会通过 URL 归并收到我们的较新数据）
+  const [keep] = mergeHistory(
+    [{ id: 'phone-h', url: 'https://same.com', title: 'T', visitedAt: 800, visitCount: 1 }],
+    [{ id: 'pc-h', url: 'https://same.com', title: 'T', visitedAt: 500, visitCount: 9 }]
+  );
+  assert.deepStrictEqual(keep, []);
 });
 
 check('脚本：远端较新 → 写入本地', () => {
@@ -87,79 +110,135 @@ check('脚本：远端较新 → 写入本地', () => {
   assert.deepStrictEqual(toLocal.map((x) => x.id).sort(), ['s1', 's2']);
 });
 
-/** ===== 2. 快照 ===== */
-console.log('\n[2] 快照构建/应用（SyncSnapshot 字段兼容）');
+check('密码：同 id 按 updatedAt 新者胜，缺失的补进来', () => {
+  const local = [
+    { id: 'p1', updatedAt: 100, password: 'old' },
+    { id: 'p2', updatedAt: 200, password: 'keep' },
+  ];
+  const remote = [
+    { id: 'p1', updatedAt: 300, password: 'new' },
+    { id: 'p3', updatedAt: 10, password: 'add' },
+    { id: 'p2', updatedAt: 50, password: 'dropped' },
+  ];
+  const out = mergePasswords(local, remote);
+  assert.deepStrictEqual(out.map((x) => x.id).sort(), ['p1', 'p3']);
+});
 
-check('构建快照字段与 Android 模型一致', () => {
+/** ===== 2. 快照（协议 v2：双空间 + 密码明文进加密信封） ===== */
+console.log('\n[2] 快照构建/应用（v2 双空间结构）');
+
+check('构建快照：version=2，主/独立空间各自成块，密码明文随信封走', () => {
   const store = tmpStore();
   store.saveBookmark({ url: 'https://github.com', title: 'GitHub' });
   store.recordVisit('https://github.com', 'GitHub', null);
-  const snap = buildSnapshot(store, { deviceId: 'dev1', deviceName: 'PC', includeVault: false });
-  assert.strictEqual(snap.version, 1);
+  store.upsertPassword({ id: 'pw1', origin: 'github.com', title: 'GitHub', username: 'a', password: 's3cret', createdAt: 1, updatedAt: 2 });
+  store.saveBookmark({ url: 'https://private.example', title: '私密页' }, SPACE_PRIVATE);
+  const snap = buildSnapshot(store, { deviceId: 'dev1', deviceName: 'PC' });
+  assert.strictEqual(snap.version, 2);
   assert.strictEqual(snap.deviceId, 'dev1');
-  assert.ok('bookmarks' in snap && 'history' in snap && 'scripts' in snap && 'settings' in snap && 'vault' in snap);
-  const bm = snap.bookmarks[0];
-  assert.deepStrictEqual(Object.keys(bm).sort(), ['createdAt', 'folder', 'id', 'title', 'updatedAt', 'url']);
-  assert.strictEqual(snap.vault, null);
+  assert.ok(snap.spaces.MAIN && snap.spaces.PRIVATE);
+  assert.deepStrictEqual(Object.keys(snap.spaces.MAIN).sort(), ['bookmarks', 'history', 'passwords']);
+  assert.strictEqual(snap.spaces.MAIN.bookmarks[0].url, 'https://github.com');
+  assert.strictEqual(snap.spaces.MAIN.passwords[0].password, 's3cret'); // 信封外层加密，字段层面是明文
+  assert.strictEqual(snap.spaces.PRIVATE.bookmarks.length, 1);
+  assert.ok(Array.isArray(snap.scripts));
 });
 
-check('应用远端快照：书签/历史/脚本 LWW 入库', () => {
+check('增量快照：since 水位只带较新条目', () => {
+  const store = tmpStore();
+  store.upsertBookmark({ id: 'b1', title: '旧', url: 'https://old.com', createdAt: 1, updatedAt: 100 }, SPACE_MAIN);
+  store.upsertBookmark({ id: 'b2', title: '新', url: 'https://new.com', createdAt: 1, updatedAt: 500 }, SPACE_MAIN);
+  const snap = buildSnapshot(store, {
+    deviceId: 'd', deviceName: 'PC',
+    since: { 'MAIN:bookmarks': 300, 'MAIN:history': 0, 'MAIN:passwords': 0, 'PRIVATE:bookmarks': 0, 'PRIVATE:history': 0, 'PRIVATE:passwords': 0, scripts: 0 },
+  });
+  assert.deepStrictEqual(snap.spaces.MAIN.bookmarks.map((b) => b.id), ['b2']);
+  // 水位为 0 的类别照常全量
+  const full = buildSnapshot(store, { deviceId: 'd', deviceName: 'PC' });
+  assert.strictEqual(full.spaces.MAIN.bookmarks.length, 2);
+});
+
+check('应用远端 v2 快照：两空间 LWW 入库 + 脚本全局', () => {
   const store = tmpStore();
   const stats = applySnapshot(store, {
-    version: 1, deviceId: 'phone', deviceName: '手机', timestamp: 1,
-    bookmarks: [{ id: 'b1', title: '知乎', url: 'https://www.zhihu.com', folder: null, createdAt: 10, updatedAt: 20 }],
-    history: [{ id: 'h1', url: 'https://www.zhihu.com', title: '知乎', visitedAt: 30, visitCount: 2 }],
+    version: 2, deviceId: 'phone', deviceName: '手机', timestamp: 1,
+    spaces: {
+      MAIN: {
+        bookmarks: [{ id: 'b1', title: '知乎', url: 'https://www.zhihu.com', folder: null, createdAt: 10, updatedAt: 20 }],
+        history: [{ id: 'h1', url: 'https://www.zhihu.com', title: '知乎', visitedAt: 30, visitCount: 2 }],
+        passwords: [{ id: 'p1', origin: 'zhihu.com', title: '知乎', username: 'u', password: 'pw', createdAt: 1, updatedAt: 2 }],
+      },
+      PRIVATE: {
+        bookmarks: [{ id: 'bp', title: '私密', url: 'https://priv.example', folder: null, createdAt: 1, updatedAt: 2 }],
+        history: [],
+        passwords: [],
+      },
+    },
     scripts: [{ id: 's1', name: 'demo', namespace: null, description: null, version: '1.0', matches: ['*://*/*'], grants: ['GM_SET_VALUE', 'BOGUS_X'], runAt: 'DOCUMENT_START', source: '// ==UserScript==', enabled: true, updatedAt: 40 }],
-    settings: {},
-  }, { passphrase: null });
-  assert.strictEqual(stats.bookmarks, 1);
+  }, {});
+  assert.strictEqual(stats.bookmarks, 2);
   assert.strictEqual(stats.history, 1);
-  assert.strictEqual(stats.scripts, 1);
-  assert.strictEqual(store.listBookmarks()[0].url, 'https://www.zhihu.com');
+  assert.strictEqual(stats.passwords, 1);
+  assert.deepStrictEqual(stats.appliedSpaces.sort(), ['MAIN', 'PRIVATE']);
+  assert.strictEqual(store.listBookmarks(SPACE_PRIVATE)[0].url, 'https://priv.example');
+  assert.strictEqual(store.listPasswords(SPACE_MAIN)[0].password, 'pw');
   assert.strictEqual(store.listHistory()[0].visitCount, 2);
   const sc = store.getScript('s1');
   assert.deepStrictEqual(sc.grants, ['GM_SET_VALUE']); // 非法 grant 被过滤
   assert.strictEqual(sc.runAt, 'DOCUMENT_START');
 });
 
+check('空间开关关掉时：对端推来的该空间数据不落库', () => {
+  const store = tmpStore();
+  const snap = {
+    version: 2, deviceId: 'p', deviceName: '手机', timestamp: 1,
+    spaces: {
+      MAIN: { bookmarks: [{ id: 'b1', title: 'x', url: 'https://x.com', folder: null, createdAt: 1, updatedAt: 1 }], history: [], passwords: [] },
+      PRIVATE: { bookmarks: [{ id: 'b2', title: 'y', url: 'https://y.com', folder: null, createdAt: 1, updatedAt: 1 }], history: [], passwords: [] },
+    },
+    scripts: [],
+  };
+  const stats = applySnapshot(store, snap, { spaces: { MAIN: true, PRIVATE: false } });
+  assert.strictEqual(stats.bookmarks, 1);
+  assert.deepStrictEqual(stats.appliedSpaces, ['MAIN']);
+  assert.strictEqual(store.listBookmarks(SPACE_PRIVATE).length, 0);
+});
+
 check('应用快照幂等：二次应用不再增加', () => {
   const store = tmpStore();
   const snap = {
-    version: 1, deviceId: 'p', deviceName: '手机', timestamp: 1,
-    bookmarks: [{ id: 'b1', title: 'x', url: 'https://x.com', folder: null, createdAt: 1, updatedAt: 1 }],
-    history: [{ id: 'h1', url: 'https://x.com', title: 'x', visitedAt: 1, visitCount: 1 }],
-    scripts: [], settings: {},
+    version: 2, deviceId: 'p', deviceName: '手机', timestamp: 1,
+    spaces: { MAIN: { bookmarks: [{ id: 'b1', title: 'x', url: 'https://x.com', folder: null, createdAt: 1, updatedAt: 1 }], history: [{ id: 'h1', url: 'https://x.com', title: 'x', visitedAt: 1, visitCount: 1 }], passwords: [] }, PRIVATE: { bookmarks: [], history: [], passwords: [] } },
+    scripts: [],
   };
   const s1 = applySnapshot(store, snap, {});
   const s2 = applySnapshot(store, snap, {});
-  assert.strictEqual(s2.bookmarks + s2.history + s2.scripts, 0);
+  assert.strictEqual(s2.bookmarks + s2.history + s2.passwords + s2.scripts, 0);
   assert.strictEqual(s1.bookmarks, 1);
+});
+
+check('畸形快照不炸：列表字段是字符串/对象/缺 id 都安全跳过', () => {
+  const store = tmpStore();
+  const stats = applySnapshot(store, {
+    version: 2, deviceId: 'p', deviceName: 'x', timestamp: 1,
+    spaces: { MAIN: { bookmarks: 'oops', history: [{ url: 'https://noid.com' }, { id: 'h1', url: 'https://ok.com', title: 'ok', visitedAt: 1, visitCount: 1 }], passwords: null }, PRIVATE: 'junk' },
+    scripts: 42,
+  }, {});
+  assert.strictEqual(stats.history, 1);
+  assert.strictEqual(stats.errors.length, 0);
 });
 
 check('模拟 Android kotlinx 序列化输出可直接解析（缺省字段）', () => {
   const store = tmpStore();
-  const androidJson = `{"version":1,"deviceId":"8f2a","deviceName":"Xiaomi 14","timestamp":1728700000000,
-    "bookmarks":[{"id":"1","title":"百度","url":"https://www.baidu.com","folder":null,"createdAt":100,"updatedAt":100,"extraField":true}],
-    "history":[{"id":"2","url":"https://www.baidu.com","title":"百度","visitedAt":200,"visitCount":4}],
-    "scripts":[],"settings":{},"unknownTopLevel":123}`;
+  const androidJson = `{"version":2,"deviceId":"8f2a","deviceName":"Xiaomi 14","timestamp":1728700000000,
+    "spaces":{"MAIN":{"bookmarks":[{"id":"1","title":"百度","url":"https://www.baidu.com","folder":null,"createdAt":100,"updatedAt":100,"extraField":true}],"history":[{"id":"2","url":"https://www.baidu.com","title":"百度","visitedAt":200,"visitCount":4}],"passwords":[]}},
+    "scripts":[],"unknownTopLevel":123}`;
   const stats = applySnapshot(store, JSON.parse(androidJson), {});
   assert.strictEqual(stats.bookmarks, 1);
   assert.strictEqual(stats.history, 1);
 });
-
-/** ===== 3. vault 互解 ===== */
-console.log('\n[3] 密码 vault（Android VaultCipher.kt 兼容）');
-
-check('Node 自加密/解密 roundtrip', () => {
-  const entries = [{ id: 'p1', origin: 'github.com', title: 'GitHub', username: 'a@b.c', password: 's3cret密', createdAt: 1, updatedAt: 2 }];
-  const blob = vault.encrypt(entries, '口令pass', 'PC');
-  assert.strictEqual(blob.formatVersion, 1);
-  assert.strictEqual(blob.itemCount, 1);
-  assert.strictEqual(blob.kdfIterations, 150000);
-  const out = vault.decrypt(blob, '口令pass');
-  assert.deepStrictEqual(out, entries);
-  assert.throws(() => vault.decrypt(blob, 'wrong'));
-});
+/** ===== 3. 加密原语互解（v2 信封，Android SyncCrypto 兼容） ===== */
+console.log('\n[3] 加密原语互解（v2 信封，Android SyncCrypto 兼容）');
 
 const JAVA_OK = (() => {
   try {
@@ -170,42 +249,59 @@ const JAVA_OK = (() => {
 
 if (JAVA_OK) {
   const toolDir = path.join(__dirname, 'interop');
-  execFileSync('javac', ['-encoding', 'utf-8', 'CipherTool.java'], { cwd: toolDir, stdio: 'pipe' });
-  const javaTool = (args, input) => execFileSync('java', ['-cp', toolDir, 'CipherTool', ...args], {
+  execFileSync('javac', ['-encoding', 'utf-8', 'SyncCryptoTool.java'], { cwd: toolDir, stdio: 'pipe' });
+  const syncTool = (args, input) => execFileSync('java', ['-cp', toolDir, 'SyncCryptoTool', ...args], {
     input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
   });
 
-  check('JDK 加密 → Node 解密（Android→PC 方向）', () => {
-    const salt = crypto.randomBytes(16);
-    const iv = crypto.randomBytes(12);
-    const entries = [
-      { id: 'p1', origin: 'github.com', title: 'GitHub', username: 'alice', password: 'pw-中文✓', createdAt: 11, updatedAt: 22 },
-      { id: 'p2', origin: 'zhihu.com', title: '知乎', username: 'bob', password: 'p@ss2', createdAt: 33, updatedAt: 44 },
-    ];
-    const plain = JSON.stringify(entries);
-    const cipherB64 = javaTool(['enc', 'test-pass-123', salt.toString('base64'), iv.toString('base64'), '150000'], plain);
-    const out = vault.decrypt({
-      formatVersion: 1, kdfSalt: salt.toString('base64'), kdfIterations: 150000,
-      iv: iv.toString('base64'), ciphertext: cipherB64, itemCount: 2, senderDeviceName: 'JDK',
-    }, 'test-pass-123');
-    assert.deepStrictEqual(out, entries);
+  check('内置共享密钥：32B、确定性，且 JDK 派生与 Node 一致', () => {
+    const k1 = cryptoSync.sharedKey();
+    assert.strictEqual(k1.length, 32);
+    assert.ok(k1.equals(cryptoSync.sharedKey()), '同进程应缓存同一把');
+    const javaKey = Buffer.from(syncTool(['sha256', cryptoSync.KEY_SEED], ''), 'base64');
+    assert.ok(k1.equals(javaKey), '两端 seed 派生密钥不一致');
   });
 
-  check('Node 加密 → JDK 解密（PC→Android 方向）', () => {
-    const entries = [{ id: 'x', origin: 'a.com', title: 'A', username: 'u', password: 'p', createdAt: 0, updatedAt: 0 }];
-    const blob = vault.encrypt(entries, 'hello-口令', 'PC');
-    const plain = javaTool(
-      ['dec', 'hello-口令', blob.kdfSalt, blob.iv, String(blob.kdfIterations)],
-      blob.ciphertext
-    );
-    assert.deepStrictEqual(JSON.parse(plain), entries);
+  check('信封：JDK 加密 → Node 解密（Android→PC）', () => {
+    const payload = { hello: '世界', n: 42, list: [1, 2, 3] };
+    const env = JSON.parse(syncTool(['seal', 'android-device'], JSON.stringify(payload)));
+    assert.strictEqual(env.v, 2);
+    assert.strictEqual(env.from, 'android-device');
+    assert.deepStrictEqual(cryptoSync.open(env), payload);
+    assert.ok(cryptoSync.isFresh(env.ts));
+  });
+
+  check('信封：Node 加密 → JDK 解密（PC→Android）', () => {
+    const payload = { snapshot: { version: 2, deviceName: 'PC' } };
+    const env = cryptoSync.seal('pc-device', payload);
+    const plain = syncTool(['open'], JSON.stringify(env));
+    assert.deepStrictEqual(JSON.parse(plain), payload);
+  });
+
+  check('信封：AAD 绑定 from —— 换个发送者身份就解不开', () => {
+    const env = cryptoSync.seal('device-A', { x: 1 });
+    env.from = 'device-B'; // 篡改发送者
+    assert.throws(() => cryptoSync.open(env));
+  });
+
+  check('信封：密文被篡改解不开（GCM 认证）', () => {
+    const env = cryptoSync.seal('d', { x: 1 });
+    const data = Buffer.from(env.data, 'base64');
+    data[0] ^= 0xff;
+    env.data = data.toString('base64');
+    assert.throws(() => cryptoSync.open(env));
+  });
+
+  check('信封：时间戳过期判为重放', () => {
+    const env = cryptoSync.seal('d', { x: 1 });
+    assert.ok(cryptoSync.isFresh(env.ts - 9 * 60 * 1000));
+    assert.ok(!cryptoSync.isFresh(env.ts - 11 * 60 * 1000));
   });
 } else {
   console.log('  - 未找到 java，跳过 JDK 互解测试');
 }
-
-/** ===== 4. HTTP 端点 ===== */
-console.log('\n[4] 同步 HTTP 端点全链路');
+/** ===== 4. HTTP 端点（协议 v2：信封全链路，无配对） ===== */
+console.log('\n[4] 同步 HTTP 端点全链路（v2 信封，自动信任）');
 
 (async () => {
   try {
@@ -213,56 +309,112 @@ console.log('\n[4] 同步 HTTP 端点全链路');
     store.saveBookmark({ url: 'https://pc.example.com', title: 'PC 页' });
     const server = new SyncServer({
       port: 28765,
+      deviceId: 'pc-1',
+      deviceName: 'TEST-PC',
       getSnapshot: () => buildSnapshot(store, { deviceId: 'pc-1', deviceName: 'TEST-PC' }),
-      onRemoteSnapshot: (snap) => applySnapshot(store, snap, {}),
+      onDelta: ({ snapshot }) => { applySnapshot(store, snapshot, {}); },
       log: () => {},
     });
     const port = await server.start();
     assert.strictEqual(port, 28765);
 
-    check('GET /health', async () => {
-      assert.ok(await client.healthCheck('127.0.0.1', 28765));
-    });
-
     // 由于 check() 是同步的，这里直接内联异步断言
-    const results = [];
     const t = async (name, fn) => {
-      try { await fn(); passed++; console.log(`  ✓ ${name}`); results.push(true); }
+      try { await fn(); passed++; console.log(`  ✓ ${name}`); }
       catch (e) { console.error(`  ✗ ${name}\n    ${e.message}`); process.exitCode = 1; }
     };
-
-    await t('POST /pairing 错码 → 403 拒绝', async () => {
-      const r = await client.pair('127.0.0.1', 28765, { deviceId: 'd', deviceName: 'X', pairingCode: '000000' });
-      assert.strictEqual(r.ok, false);
-    });
-
-    await t('POST /pairing 正确码 → ok', async () => {
-      const r = await client.pair('127.0.0.1', 28765, { deviceId: 'd', deviceName: 'X', pairingCode: server.pairingCode });
-      assert.strictEqual(r.ok, true);
-    });
-
-    await t('GET /snapshot 返回 SyncResponse 包装', async () => {
-      const snap = await client.pullSnapshot('127.0.0.1', 28765);
-      assert.ok(snap);
-      assert.strictEqual(snap.deviceId, 'pc-1');
-      assert.strictEqual(snap.bookmarks[0].url, 'https://pc.example.com');
-    });
-
-    await t('POST /push 手机快照 → 服务端 LWW 合并', async () => {
-      const ok = await client.pushSnapshot('127.0.0.1', 28765, {
-        version: 1, deviceId: 'phone-1', deviceName: '手机', timestamp: Date.now(),
-        bookmarks: [{ id: 'pb1', title: '手机书签', url: 'https://phone.example.com', folder: null, createdAt: 1, updatedAt: 999 }],
-        history: [{ id: 'ph1', url: 'https://phone.example.com', title: '手机历史', visitedAt: 5, visitCount: 2 }],
-        scripts: [], settings: {}, vault: null,
+    const rawPost = async (path, body) => {
+      const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       });
-      assert.ok(ok);
-      assert.ok(store.listBookmarks().some((b) => b.id === 'pb1'));
-      assert.ok(store.listHistory().some((h) => h.id === 'ph1'));
+      return { status: res.status, json: await res.json().catch(() => null) };
+    };
+
+    await t('GET /health 返回 v2 协议标识与设备名', async () => {
+      const info = await client.health('127.0.0.1', 28765);
+      assert.strictEqual(info.app, 'justbrowse');
+      assert.strictEqual(info.protocolVersion, 2);
+      assert.strictEqual(info.deviceId, 'pc-1');
+      assert.strictEqual(info.deviceName, 'TEST-PC');
+    });
+
+    await t('v1 旧端点（明文 GET /snapshot）→ 426 提示升级', async () => {
+      const res = await fetch(`http://127.0.0.1:${port}/snapshot`);
+      assert.strictEqual(res.status, 426);
+    });
+
+    await t('密钥不对的信封 → 403 拒收（防明文 + 防篡改）', async () => {
+      // 用另一个 AES key 封的信封 = 篡改/异构客户端
+      const bad = cryptoSync.seal('stranger', {});
+      // 手工把 data 换成用别的 key 加密的内容
+      const crypto2 = require('crypto');
+      const otherKey = crypto2.createHash('sha256').update('another-seed', 'utf8').digest();
+      const iv = crypto2.randomBytes(12);
+      const c = crypto2.createCipheriv('aes-256-gcm', otherKey, iv);
+      c.setAAD(Buffer.from(`stranger|${bad.ts}`, 'utf8'));
+      const body = Buffer.concat([c.update(Buffer.from('{}')), c.final(), c.getAuthTag()]);
+      bad.from = 'stranger';
+      bad.iv = iv.toString('base64');
+      bad.data = body.toString('base64');
+      const r = await rawPost('/snapshot', bad);
+      assert.strictEqual(r.status, 403);
+    });
+
+    await t('v2 信封拉取：任何 JustBrowse 设备无需配对即可拿快照（自动信任模型）', async () => {
+      const res = await client.pullSnapshot('127.0.0.1', 28765, 'phone-1');
+      assert.ok(!res.error, res.error || '');
+      assert.strictEqual(res.snapshot.version, 2);
+      assert.strictEqual(res.snapshot.deviceId, 'pc-1');
+      assert.strictEqual(res.snapshot.spaces.MAIN.bookmarks[0].url, 'https://pc.example.com');
+    });
+
+    await t('POST /delta 信封推送 → 服务端 LWW 合并（两空间）', async () => {
+      const snap = {
+        version: 2, deviceId: 'phone-1', deviceName: '手机', timestamp: Date.now(),
+        spaces: {
+          MAIN: {
+            bookmarks: [{ id: 'pb1', title: '手机书签', url: 'https://phone.example.com', folder: null, createdAt: 1, updatedAt: 999 }],
+            history: [{ id: 'ph1', url: 'https://phone.example.com', title: '手机历史', visitedAt: 5, visitCount: 2 }],
+            passwords: [{ id: 'pp1', origin: 'phone.example.com', title: 'P', username: 'u', password: 'pw', createdAt: 1, updatedAt: 3 }],
+          },
+          PRIVATE: { bookmarks: [{ id: 'pbp', title: '私密', url: 'https://priv.phone.example', folder: null, createdAt: 1, updatedAt: 2 }], history: [], passwords: [] },
+        },
+        scripts: [],
+      };
+      const res = await client.pushSnapshot('127.0.0.1', 28765, 'phone-1', snap);
+      assert.ok(res.ok, res.message || '');
+      assert.ok(store.listBookmarks(SPACE_MAIN).some((b) => b.id === 'pb1'));
+      assert.ok(store.listHistory(0, SPACE_MAIN).some((h) => h.id === 'ph1'));
+      assert.ok(store.listPasswords(SPACE_MAIN).some((p) => p.id === 'pp1'));
+      assert.ok(store.listBookmarks(SPACE_PRIVATE).some((b) => b.id === 'pbp'));
     });
 
     await t('拉取合并后能取到推送进来的数据', async () => {
-      const snap = await client.pullSnapshot('127.0.0.1', 28765);
-      assert.ok(snap.bookmarks.some((b) => b.id === 'pb1'));
+      const res = await client.pullSnapshot('127.0.0.1', 28765, 'phone-1');
+      assert.ok(res.snapshot.spaces.MAIN.bookmarks.some((b) => b.id === 'pb1'));
+    });
+
+    await t('旧时间戳的信封 → 401 拒收（重放/时钟漂移保护）', async () => {
+      const env = cryptoSync.seal('phone-1', {});
+      env.ts -= 11 * 60 * 1000;
+      const r = await rawPost('/snapshot', env);
+      assert.strictEqual(r.status, 401);
+    });
+
+    await t('篡改密文的信封 → 403 拒收', async () => {
+      const env = cryptoSync.seal('phone-1', {});
+      const data = Buffer.from(env.data, 'base64');
+      data[0] ^= 0xff;
+      env.data = data.toString('base64');
+      const r = await rawPost('/snapshot', env);
+      assert.strictEqual(r.status, 403);
+    });
+
+    await t('缺少 from 的信封 → 400 拒收', async () => {
+      const env = cryptoSync.seal('phone-1', {});
+      delete env.from;
+      const r = await rawPost('/snapshot', env);
+      assert.strictEqual(r.status, 400);
     });
 
     await server.stop();
@@ -271,6 +423,48 @@ console.log('\n[4] 同步 HTTP 端点全链路');
     console.error('HTTP 测试失败:', e);
     process.exitCode = 1;
   }
+
+  /** ===== 4.5 设备表 ===== */
+  console.log('\n[4.5] PeerStore（已知设备 + 水位 + 忽略）');
+
+  check('upsert/get/active/忽略恢复 + 水位只前进不后退', () => {
+    const file = path.join(os.tmpdir(), `jb-peers-${Date.now()}-${Math.random()}.json`);
+    const ps = new PeerStore(file);
+    ps.upsert({ deviceId: 'd1', deviceName: '手机' });
+    ps.setWatermark('d1', 'MAIN', 'history', 100);
+    ps.setWatermark('d1', 'MAIN', 'history', 50);
+    assert.strictEqual(ps.watermark('d1', 'MAIN', 'history'), 100);
+    assert.strictEqual(ps.watermark('d1', 'MAIN', 'bookmarks'), 0);
+    ps.setWatermark('d1', 'GLOBAL', 'scripts', 7);
+    assert.strictEqual(ps.watermark('d1', 'GLOBAL', 'scripts'), 7);
+    assert.strictEqual(ps.get('d1').deviceName, '手机');
+    ps.upsert({ deviceId: 'd1', lastSyncAt: 12345 });
+    assert.strictEqual(ps.get('d1').lastSyncAt, 12345);
+    // 忽略：active() 不再包含，watermark 保留（恢复同步后不重推全部）
+    ps.upsert({ deviceId: 'd1', ignored: true });
+    assert.deepStrictEqual(ps.active().map((p) => p.deviceId), []);
+    assert.strictEqual(ps.watermark('d1', 'MAIN', 'history'), 100);
+    ps.upsert({ deviceId: 'd1', ignored: false });
+    assert.deepStrictEqual(ps.active().map((p) => p.deviceId), ['d1']);
+    assert.ok(ps.remove('d1'));
+    assert.strictEqual(ps.get('d1'), null);
+  });
+
+  check('落盘 roundtrip：重开同一文件读得回（含 ignored 与水位）', () => {
+    const file = path.join(os.tmpdir(), `jb-peers-rt-${Date.now()}-${Math.random()}.json`);
+    const ps = new PeerStore(file);
+    ps.upsert({ deviceId: 'd1', deviceName: '手机', host: '192.168.1.9', port: 8765 });
+    ps.upsert({ deviceId: 'd2', deviceName: '平板', ignored: true });
+    ps.setWatermark('d1', 'PRIVATE', 'passwords', 42);
+    const ps2 = new PeerStore(file);
+    assert.strictEqual(ps2.get('d1').deviceName, '手机');
+    assert.strictEqual(ps2.get('d1').host, '192.168.1.9');
+    assert.strictEqual(ps2.get('d1').port, 8765);
+    assert.strictEqual(ps2.watermark('d1', 'PRIVATE', 'passwords'), 42);
+    assert.strictEqual(ps2.get('d2').ignored, true);
+    assert.deepStrictEqual(ps2.active().map((p) => p.deviceId), ['d1']);
+  });
+
 
   /** ===== 5. 规则匹配 ===== */
   console.log('\n[5] 广告过滤 / 油猴匹配');
@@ -823,15 +1017,19 @@ console.log('\n[4] 同步 HTTP 端点全链路');
   check('远端快照字段乱来（字符串当数组、条目不是对象）：不抛，且好的那条照样入库', () => {
     const store = tmpStore();
     const stats = applySnapshot(store, {
-      deviceName: '旧版本手机',
-      bookmarks: '我不是数组',
-      history: [null, 42, '也不是对象', { id: 'good', url: 'https://ok.example.com', title: '好的那条', visitedAt: 5, visitCount: 1 }],
+      version: 2,
+      deviceName: '手机',
+      spaces: {
+        MAIN: {
+          bookmarks: '我不是数组',
+          history: [null, 42, '也不是对象', { id: 'good', url: 'https://ok.example.com', title: '好的那条', visitedAt: 5, visitCount: 1 }],
+          passwords: 'junk',
+        },
+      },
       scripts: { id: '我也不是数组' },
-      vault: 123,
     });
     assert.ok(store.listHistory().some((h) => h.id === 'good'), '[control] 坏条目不能把好的那条一起带下去');
     assert.strictEqual(stats.history, 1);
-    assert.strictEqual(stats.vaultSkipped, true, '没配口令时 vault 标成跳过，而不是崩在解密上');
   });
 
   check('远端脚本条目的 matches/grants 是字符串数组：护栏不能把它们当成「不是对象」全滤掉（control）', () => {
@@ -862,8 +1060,10 @@ console.log('\n[4] 同步 HTTP 端点全链路');
     store.upsertBookmark({ id: 'pc1', title: '本机', url: 'https://pc.example.com', createdAt: 1, updatedAt: 1 });
     const server = new SyncServer({
       port: 28791,
+      deviceId: 'pc-1',
+      deviceName: 'PC',
       getSnapshot: () => buildSnapshot(store, { deviceId: 'pc-1', deviceName: 'PC' }),
-      onRemoteSnapshot: () => { throw new Error('本机合并就是要炸'); },
+      onDelta: () => { throw new Error('本机合并就是要炸'); },
       log: () => {},
     });
     const port = await server.start();
@@ -877,19 +1077,20 @@ console.log('\n[4] 同步 HTTP 端点全链路');
       });
 
       assert.ok(await client.healthCheck('127.0.0.1', port), '畸形请求之后 /health 还要能答');
-      const snap = await client.pullSnapshot('127.0.0.1', port);
-      assert.ok(snap && snap.bookmarks.some((b) => b.id === 'pc1'), '[control] 正常 GET 不受畸形请求影响');
+      const snap = await client.pullSnapshot('127.0.0.1', port, 'phone-1');
+      assert.ok(!snap.error, '正常信封拉取不受畸形请求影响');
+      assert.ok(snap.snapshot.spaces.MAIN.bookmarks.some((b) => b.id === 'pc1'), '[control] 正常请求拿得到数据');
 
       // 本机合并异常必须是「对端看得见失败」，不能报成推送成功
-      const pushed = await client.pushSnapshot('127.0.0.1', port, {
-        version: 1, deviceId: 'phone-1', deviceName: '手机', timestamp: Date.now(),
-        bookmarks: [{ id: 'pb1', title: '手机书签', url: 'https://phone.example.com', folder: null, createdAt: 1, updatedAt: 999 }],
-        history: [], scripts: [], settings: {}, vault: null,
+      const pushed = await client.pushSnapshot('127.0.0.1', port, 'phone-1', {
+        version: 2, deviceId: 'phone-1', deviceName: '手机', timestamp: Date.now(),
+        spaces: { MAIN: { bookmarks: [{ id: 'pb1', title: '手机书签', url: 'https://phone.example.com', folder: null, createdAt: 1, updatedAt: 999 }], history: [], passwords: [] }, PRIVATE: { bookmarks: [], history: [], passwords: [] } },
+        scripts: [],
       });
-      assert.strictEqual(pushed, false, '本机合并炸了要回 5xx，不能让手机以为推成功了');
+      assert.strictEqual(pushed.ok, undefined, '本机合并炸了要回 5xx，不能让手机以为推成功了');
 
       const raw = await new Promise((resolve, reject) => {
-        const req = http.request({ port, method: 'POST', path: '/push' }, (res) => {
+        const req = http.request({ port, method: 'POST', path: '/delta' }, (res) => {
           let body = '';
           res.on('data', (c) => { body += c; });
           res.on('end', () => resolve({ status: res.statusCode, body }));
@@ -902,7 +1103,7 @@ console.log('\n[4] 同步 HTTP 端点全链路');
 
       // 半途断开的 body：不能留一条永远不结束的 Promise 吊在服务里
       await new Promise((resolve) => {
-        const req = http.request({ port, method: 'POST', path: '/push' }, (res) => { res.on('data', () => {}); res.on('end', resolve); });
+        const req = http.request({ port, method: 'POST', path: '/delta' }, (res) => { res.on('data', () => {}); res.on('end', resolve); });
         req.on('error', () => {});
         req.write('{"deviceName":"半截');
         req.destroy();
@@ -911,10 +1112,11 @@ console.log('\n[4] 同步 HTTP 端点全链路');
       assert.ok(await client.healthCheck('127.0.0.1', port), '断开一半的推送之后服务还活着');
 
       // 快照构建本身炸了（坏文件/内存不足）也要有明确答复，而不是把请求吊死
-      const sick = new SyncServer({ port: 28792, getSnapshot: () => { throw new Error('本地库读不出来'); }, onRemoteSnapshot: () => {}, log: () => {} });
+      const sick = new SyncServer({ port: 28792, deviceId: 'pc-2', deviceName: 'PC', getSnapshot: () => { throw new Error('本地库读不出来'); }, onDelta: () => {}, log: () => {} });
       const sickPort = await sick.start();
       try {
-        assert.strictEqual(await client.pullSnapshot('127.0.0.1', sickPort), null, '拉取方看到的是失败而不是挂住');
+        const r = await client.pullSnapshot('127.0.0.1', sickPort, 'phone-1');
+        assert.ok(r.error, '拉取方看到的是失败而不是挂住');
         assert.ok(await client.healthCheck('127.0.0.1', sickPort), '[control] 快照构建失败不影响服务本身');
       } finally {
         await sick.stop();

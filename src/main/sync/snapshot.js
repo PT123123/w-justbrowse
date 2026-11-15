@@ -1,19 +1,33 @@
 'use strict';
 /**
- * 同步快照构建与应用 — 对应 SyncSnapshotProvider.kt / RealSyncController.applyRemoteSnapshot。
+ * 同步快照构建与应用 — 协议 v2（对应 Android SyncSnapshotProvider.kt 的 v2 版）。
  *
- * 快照结构与 Android kotlinx.serialization 模型字段完全一致（camelCase）：
- * { version, deviceId, deviceName, timestamp, bookmarks[], history[], scripts[], settings{}, vault? }
+ * v2 结构（camelCase，两端字段完全对齐）：
+ * {
+ *   version: 2, deviceId, deviceName, timestamp,
+ *   spaces: {
+ *     MAIN:    { bookmarks[], history[], passwords[] },
+ *     PRIVATE: { bookmarks[], history[], passwords[] }
+ *   },
+ *   scripts: []        // 油猴脚本两端全局共享，不分区
+ * }
  *
- * 同步固定读写主空间：独立空间的历史/Cookie/书签/密码不出本机
- * （Android 端快照隐式取「当下所在空间」，PC 端把这条口子显式钉死）。
+ * 与 v1 的差别：
+ * - 主空间/独立空间各自成块，两端都同步（空间各自有开关）
+ * - 密码以明文字段进「加密信封」整体传输（v2 全通道 AES-256-GCM，配对码派生密钥），
+ *   不再有独立口令 vault；落盘加密仍由各端 SecureStore（PC）/Keystore（Android）负责
+ * - `since`（watermarks）缺省时为全量快照；传入水位则只带较新的条目（实时增量推送）
  */
 
-const { SPACE_MAIN } = require('../store');
-
-const { mergeBookmarks, mergeHistory, mergeScripts } = require('./lww');
-const vault = require('./vault');
+const { SPACE_MAIN, SPACE_PRIVATE } = require('../store');
+const { mergeBookmarks, mergeHistory, mergeScripts, mergePasswords } = require('./lww');
 const { reportError } = require('../diag');
+
+/** 各类别的「时间戳」字段：书签/密码/脚本按 updatedAt，历史按 visitedAt（重复访问会顶新） */
+const KIND_FIELD = { bookmarks: 'updatedAt', history: 'visitedAt', passwords: 'updatedAt', scripts: 'updatedAt' };
+
+/** 快照携带的历史条数上限（与 Android observeRecent(5000) 一致） */
+const HISTORY_SYNC_LIMIT = 5000;
 
 /** 本地数据 → 同步模型（Android SyncSnapshotProvider.toSync 的镜像） */
 function bookmarkToSync(b) {
@@ -65,36 +79,42 @@ function passwordToSync(p) {
   };
 }
 
+/** 增量过滤：只留时间戳字段大于水位的条目（watermark=0 → 全量） */
+function pickUpdated(list, kind, watermark) {
+  const field = KIND_FIELD[kind];
+  if (!watermark) return list;
+  return list.filter((x) => (Number(x[field]) || 0) > watermark);
+}
+
+/** 单个空间的本地数据 → 同步块 */
+function buildSpaceSnapshot(store, space, since) {
+  const wm = (kind) => (since && since[`${space}:${kind}`]) || 0;
+  const recentHistory = [...store.listHistory(0, space)]
+    .sort((a, b) => b.visitedAt - a.visitedAt)
+    .slice(0, HISTORY_SYNC_LIMIT);
+  return {
+    bookmarks: pickUpdated(store.listBookmarks(space), 'bookmarks', wm('bookmarks')).map(bookmarkToSync),
+    history: pickUpdated(recentHistory, 'history', wm('history')).map(historyToSync),
+    passwords: pickUpdated(store.listPasswords(space), 'passwords', wm('passwords')).map(passwordToSync),
+  };
+}
+
 /**
  * 构建本地快照。
  * @param store DataStore
- * @param opts { deviceId, deviceName, includeVault, passphrase }
+ * @param opts { deviceId, deviceName, spaces?: {MAIN, PRIVATE}, since?: {'MAIN:history': ts, ...} }
  */
-function buildSnapshot(store, { deviceId, deviceName, includeVault = false, passphrase = null }) {
-  const recentHistory = store.listHistory(0, SPACE_MAIN).sort((a, b) => b.visitedAt - a.visitedAt).slice(0, 5000);
-
-  let vaultBlob = null;
-  if (includeVault && passphrase) {
-    try {
-      const entries = store.listPasswords(SPACE_MAIN).map(passwordToSync);
-      if (entries.length > 0) vaultBlob = vault.encrypt(entries, passphrase, deviceName);
-    } catch (e) {
-      // 口令/加密有问题只影响密码这一类：书签历史照旧同步，别让一次加密异常把整个快照请求砸了
-      reportError('sync-vault-encrypt', e);
-      vaultBlob = null;
-    }
-  }
-
+function buildSnapshot(store, { deviceId, deviceName, spaces = { MAIN: true, PRIVATE: true }, since = null }) {
+  const out = {};
+  if (spaces.MAIN !== false) out.MAIN = buildSpaceSnapshot(store, SPACE_MAIN, since);
+  if (spaces.PRIVATE !== false) out.PRIVATE = buildSpaceSnapshot(store, SPACE_PRIVATE, since);
   return {
-    version: 1,
+    version: 2,
     deviceId,
     deviceName,
     timestamp: Date.now(),
-    bookmarks: store.listBookmarks(SPACE_MAIN).map(bookmarkToSync),
-    history: recentHistory.map(historyToSync),
-    scripts: store.listScripts().map(scriptToSync),
-    settings: {},
-    vault: vaultBlob,
+    spaces: out,
+    scripts: pickUpdated(store.listScripts(), 'scripts', (since && since.scripts) || 0).map(scriptToSync),
   };
 }
 
@@ -105,9 +125,8 @@ const GRANT_NAMES = new Set([
 const RUN_AT = new Set(['DOCUMENT_START', 'DOCUMENT_END', 'DOCUMENT_IDLE']);
 
 /**
- * 远端快照里的列表字段：局域网那头是**外部输入**（旧版本 App、被人改过的包、
- * 拿到配对码的任何设备）。字段类型不对、条目不是对象、id 缺失都可能，
- * 一律先归一化再用 —— 否则一句 mergeHistory(…, "abc") 就把主进程砸了。
+ * 远端快照里的列表字段：局域网那头是**外部输入**（就算有配对码，也可能是被改过的包）。
+ * 字段类型不对、条目不是对象、id 缺失都可能，一律先归一化再用 —— 否则一句 mergeHistory(…, "abc") 就把主进程砸了。
  */
 function remoteList(value) {
   if (!Array.isArray(value)) return [];
@@ -125,20 +144,20 @@ function numberTo(value, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-/** 条目 → 本地写入形状：数字字段兜底，字符串字段统一成文本 */
+/** 条目 → 本地写入形状：数字字段兜底 */
 function normalizeTimes(item) {
   return { ...item, createdAt: numberTo(item.createdAt), updatedAt: numberTo(item.updatedAt) };
 }
 
 /**
  * 应用远端快照（LWW 合并进本地存储）。
- * @param opts { passphrase } 已配置的密码同步口令；远端带 vault 而无口令时跳过密码并标记
- * @returns { bookmarks, history, scripts, passwords, vaultSkipped, vaultFailed }
+ * @param opts { spaces?: {MAIN, PRIVATE}, secureStore?: SecureStore }
+ * @returns { bookmarks, history, passwords, scripts, appliedSpaces, passwordSpaces, errors }
  *
- * 每一类各自成一段：远端书签坏了不能连累历史一起不合并。
+ * 每一类各自成段：远端书签坏了不能连累历史一起不合并。
  */
-function applySnapshot(store, snapshot, { passphrase = null } = {}) {
-  const stats = { bookmarks: 0, history: 0, scripts: 0, passwords: 0, vaultSkipped: false, vaultFailed: false, errors: [] };
+function applySnapshot(store, snapshot, { spaces = { MAIN: true, PRIVATE: true }, secureStore = null } = {}) {
+  const stats = { bookmarks: 0, history: 0, passwords: 0, scripts: 0, appliedSpaces: [], passwordSpaces: [], errors: [] };
   if (!snapshot || typeof snapshot !== 'object') return stats;
 
   const note = (section, e) => {
@@ -146,48 +165,76 @@ function applySnapshot(store, snapshot, { passphrase = null } = {}) {
     stats.errors.push(`${section}: ${e.message}`);
   };
 
-  // 书签
-  try {
-    const bm = mergeBookmarks(store.listBookmarks(SPACE_MAIN).map(bookmarkToSync), remoteList(snapshot.bookmarks).map(normalizeTimes));
-    for (const b of [...bm.toAddLocally, ...bm.toUpdateLocally]) {
-      if (!b.url) continue;
-      store.upsertBookmark({
-        id: b.id,
-        title: b.title,
-        url: b.url,
-        folder: b.folder ?? null,
-        faviconUrl: null,
-        createdAt: b.createdAt,
-        updatedAt: b.updatedAt,
-      }, SPACE_MAIN);
-      stats.bookmarks++;
+  for (const space of [SPACE_MAIN, SPACE_PRIVATE]) {
+    const remote = snapshot.spaces && snapshot.spaces[space];
+    if (!remote || typeof remote !== 'object') continue;
+    if (spaces[space] === false) continue; // 本端关了这个空间的同步 → 对端推来也不落库
+    stats.appliedSpaces.push(space);
+
+    // 书签
+    try {
+      const bm = mergeBookmarks(store.listBookmarks(space).map(bookmarkToSync), remoteList(remote.bookmarks).map(normalizeTimes));
+      for (const b of [...bm.toAddLocally, ...bm.toUpdateLocally]) {
+        if (!b.url) continue;
+        store.upsertBookmark({
+          id: b.id,
+          title: b.title,
+          url: b.url,
+          folder: b.folder ?? null,
+          faviconUrl: null,
+          createdAt: b.createdAt,
+          updatedAt: b.updatedAt,
+        }, space);
+        stats.bookmarks++;
+      }
+    } catch (e) {
+      note(`书签(${space})`, e);
     }
-  } catch (e) {
-    note('书签', e);
+
+    // 历史
+    try {
+      const remoteHistory = remoteList(remote.history).map((h) => ({
+        ...h,
+        visitedAt: numberTo(h.visitedAt),
+        visitCount: numberTo(h.visitCount, 1),
+      }));
+      const [historyToLocal] = mergeHistory(store.listHistory(0, space), remoteHistory);
+      for (const h of historyToLocal) {
+        if (!h.url) continue;
+        store.upsertHistoryItem(h, space);
+        stats.history++;
+      }
+      if (historyToLocal.length) {
+        store.pruneHistory(space);
+        store.historyStore(space).saveSoon();
+      }
+    } catch (e) {
+      note(`历史(${space})`, e);
+    }
+
+    // 密码：v2 起明文在加密信封里，直接合并
+    try {
+      const toApply = mergePasswords(store.listPasswords(space), remoteList(remote.passwords).map(normalizeTimes));
+      for (const p of toApply) {
+        if (!p.origin) continue;
+        store.upsertPassword({
+          id: p.id,
+          origin: p.origin,
+          title: p.title,
+          username: p.username,
+          password: p.password,
+          createdAt: numberTo(p.createdAt),
+          updatedAt: numberTo(p.updatedAt),
+        }, space);
+        stats.passwords++;
+      }
+      if (toApply.length) stats.passwordSpaces.push(space);
+    } catch (e) {
+      note(`密码(${space})`, e);
+    }
   }
 
-  // 历史
-  try {
-    const remoteHistory = remoteList(snapshot.history).map((h) => ({
-      ...h,
-      visitedAt: numberTo(h.visitedAt),
-      visitCount: numberTo(h.visitCount, 1),
-    }));
-    const [historyToLocal] = mergeHistory(store.listHistory(0, SPACE_MAIN), remoteHistory);
-    for (const h of historyToLocal) {
-      if (!h.url) continue;
-      store.upsertHistoryItem(h, SPACE_MAIN);
-      stats.history++;
-    }
-    if (historyToLocal.length) {
-      store.pruneHistory(SPACE_MAIN);
-      store.historyStore(SPACE_MAIN).saveSoon();
-    }
-  } catch (e) {
-    note('历史', e);
-  }
-
-  // 脚本
+  // 脚本（全局，不分区）
   try {
     const remoteScripts = remoteList(snapshot.scripts).map((s) => ({
       ...s,
@@ -219,36 +266,7 @@ function applySnapshot(store, snapshot, { passphrase = null } = {}) {
     note('脚本', e);
   }
 
-  // 密码 vault：需要双方相同口令
-  if (snapshot.vault) {
-    if (!passphrase) {
-      stats.vaultSkipped = true;
-    } else {
-      try {
-        const entries = vault.decrypt(snapshot.vault, passphrase);
-        for (const remote of entries) {
-          const existing = store.listPasswords(SPACE_MAIN).find((p) => p.id === remote.id);
-          if (!existing || remote.updatedAt > existing.updatedAt) {
-            store.upsertPassword({
-              id: remote.id,
-              origin: remote.origin,
-              title: remote.title,
-              username: remote.username,
-              password: remote.password,
-              createdAt: remote.createdAt || 0,
-              updatedAt: remote.updatedAt || 0,
-            }, SPACE_MAIN);
-            stats.passwords++;
-          }
-        }
-      } catch (e) {
-        console.error('[sync] vault 解密失败:', e.message);
-        stats.vaultFailed = true;
-      }
-    }
-  }
-
   return stats;
 }
 
-module.exports = { buildSnapshot, applySnapshot };
+module.exports = { buildSnapshot, applySnapshot, buildSpaceSnapshot, KIND_FIELD, HISTORY_SYNC_LIMIT };

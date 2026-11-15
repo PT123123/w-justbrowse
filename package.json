@@ -1,7 +1,7 @@
 {
   "name": "justbrowse-pc",
   "productName": "JustBrowse",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "JustBrowse 浏览器 Windows 版 — 与 Android 版同一套局域网同步协议，书签/历史/脚本/密码互通",
   "main": "src/main/main.js",
   "author": "PT123123",

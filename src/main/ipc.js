@@ -10,7 +10,6 @@ const { ipcMain, dialog, clipboard, nativeTheme, shell } = require('electron');
 const { parseMetadata } = require('./userscripts/engine');
 const browserdata = require('./importers/browserdata');
 const { SPACE_LABELS, SPACE_PRIVATE, normalizeSpace } = require('./store');
-const vault = require('./sync/vault');
 const { safeSend, reportError, getLogPath } = require('./diag');
 
 function registerIpc(ctx) {
@@ -334,19 +333,14 @@ function registerIpc(ctx) {
     }
   });
 
-  /** ===== 同步 ===== */
+  /** ===== 同步（协议 v2 实时引擎） ===== */
 
   ipcMain.handle('sync:getState', () => ({ ...sync.state, syncLog: store.syncLog.data }));
-  ipcMain.handle('sync:startServer', () => sync.startServer());
-  ipcMain.handle('sync:stopServer', () => sync.stopServer());
-  ipcMain.handle('sync:startDiscovery', () => sync.startDiscovery());
-  ipcMain.handle('sync:stopDiscovery', () => sync.stopDiscovery());
-  ipcMain.handle('sync:connect', (_, { host, port, code }) => sync.connect(host, Number(port), String(code)));
-  ipcMain.handle('sync:selectPeer', (_, peer) => { sync.selectPeer(peer || {}); return null; });
-  ipcMain.handle('sync:pull', () => sync.pullAndMerge());
-  ipcMain.handle('sync:push', () => sync.push());
-  ipcMain.handle('sync:setVault', (_, { include, passphrase }) => { sync.configureVault(include, passphrase); return null; });
-  ipcMain.handle('sync:generatePassphrase', () => vault.generatePassphrase());
+  ipcMain.handle('sync:setAuto', (_, { enabled }) => { sync.setAuto(!!enabled); return null; });
+  ipcMain.handle('sync:setSpace', (_, { space, enabled }) => { sync.setSpaceEnabled(String(space || ''), !!enabled); return null; });
+  ipcMain.handle('sync:addPeer', (_, { host, port }) => sync.addPeer(String(host || ''), Number(port) || 0));
+  ipcMain.handle('sync:setIgnored', (_, { deviceId, ignored }) => { sync.setIgnored(String(deviceId || ''), !!ignored); return null; });
+  ipcMain.handle('sync:syncNow', () => sync.syncNow());
 
   /** ===== 视频嗅探 ===== */
 

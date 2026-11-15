@@ -1,28 +1,32 @@
 'use strict';
 /**
- * 同步服务端 — core/sync/SyncServer.kt 的等价实现（Node http）。
+ * 同步服务端 — 协议 v2（信封加密，混淆级：密钥内嵌两端 App，无配对流程）。
  *
- * 端点（与 Android Ktor 版一致）：
- * - GET  /snapshot  → { ok, snapshot }
- * - POST /pairing   → 校验配对码 → { ok, message }（错码 403）
- * - POST /push      ← SyncSnapshot → { ok }
- * - GET  /health    → 200
+ * 端点：
+ * - GET  /health    → 明文 {app, protocolVersion:2, deviceId, deviceName}（识别/版本探测，无用户数据）
+ * - POST /snapshot  → 信封{} → 信封{ok, snapshot}
+ * - POST /delta     → 信封{snapshot} → 信封{ok}（增量/全量推送，LWW 幂等合并）
+ * - v1 旧端点（GET /snapshot、POST /push 明文）→ 426，提示两端升级
+ *
+ * 所有请求与响应都是信封：用内置共享密钥解请求、封响应；解不开/时间戳过期一律拒绝。
+ * 没有 /pairing：设备发现彼此即自动同步，「忽略某台设备」由控制器在应用层把关。
  */
 
 const http = require('http');
-const crypto = require('crypto');
 const { reportError } = require('../diag');
+const crypto = require('./crypto');
 
 class SyncServer {
   /**
-   * @param opts { port, getSnapshot(), onRemoteSnapshot(snapshot), log() }
+   * @param opts { port, deviceId, deviceName, getSnapshot(), onDelta({fromDeviceId, snapshot}), log() }
    */
-  constructor({ port, getSnapshot, onRemoteSnapshot, log = () => {} }) {
+  constructor({ port, deviceId, deviceName, getSnapshot, onDelta, log = () => {} }) {
     this.port = port;
+    this.deviceId = deviceId;
+    this.deviceName = deviceName;
     this.getSnapshot = getSnapshot;
-    this.onRemoteSnapshot = onRemoteSnapshot;
+    this.onDelta = onDelta || (() => {});
     this.log = log;
-    this.pairingCode = String(100000 + crypto.randomInt(900000));
     this.server = null;
     this.actualPort = 0;
   }
@@ -47,7 +51,7 @@ class SyncServer {
       server.listen(this.port, '0.0.0.0', () => {
         this.actualPort = server.address().port;
         this.server = server;
-        this.log(`同步服务已启动，端口 ${this.actualPort}`);
+        this.log(`同步服务已启动（协议 v2），端口 ${this.actualPort}`);
         resolve(this.actualPort);
       });
     });
@@ -84,6 +88,18 @@ class SyncServer {
     }
   }
 
+  /** 用内置共享密钥封一个响应信封 */
+  respondSealed(res, payload) {
+    try {
+      if (res.writableEnded || res.destroyed) return;
+      const envelope = crypto.seal(this.deviceId, payload);
+      if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(envelope));
+    } catch (e) {
+      this.log(`响应封包失败（对端已断开）：${e && e.message}`);
+    }
+  }
+
   readBody(req) {
     return new Promise((resolve, reject) => {
       const chunks = [];
@@ -100,15 +116,48 @@ class SyncServer {
     });
   }
 
+  /** 解开请求信封：返回 payload，失败返回 { error: status, message } */
+  unsealRequest(envelope) {
+    const from = envelope && typeof envelope === 'object' ? String(envelope.from || '') : '';
+    if (!from) return { error: 400, message: '信封缺少 from' };
+    if (!crypto.isFresh(envelope.ts)) return { error: 401, message: '信封时间戳过期（检查两端系统时钟）' };
+    try {
+      return { from, payload: crypto.open(envelope) };
+    } catch (e) {
+      return { error: 403, message: `信封解密失败：${e.message}` };
+    }
+  }
+
   async route(req, res) {
     const url = (req.url || '/').split('?')[0];
-    // 兜底交给 createServer 的 .catch（回 500），这里只管把每步的失败说清楚
+
     if (req.method === 'GET' && url === '/health') {
-      return this.respond(res, 200, { status: 'ok', app: 'justbrowse' });
+      return this.respond(res, 200, {
+        app: 'justbrowse',
+        protocolVersion: crypto.PROTOCOL_VERSION,
+        deviceId: this.deviceId,
+        deviceName: this.deviceName,
+      });
     }
 
-    if (req.method === 'GET' && url === '/snapshot') {
-      // 本地数据读不出来（坏文件/内存不够）时也要给对端一个明确答复，而不是把请求吊住
+    // v1 旧端点：明文快照拉取/推送。协议 v2 已无明文通道，明说「要升级」而不是静默 404
+    if ((req.method === 'GET' && url === '/snapshot') || (req.method === 'POST' && url === '/push')) {
+      return this.respond(res, 426, {
+        ok: false,
+        error: 'version',
+        message: '对端是旧版（协议 v1 明文通道已停用），请两端都升级 JustBrowse',
+      });
+    }
+
+    if (req.method === 'POST' && url === '/snapshot') {
+      let body;
+      try {
+        body = JSON.parse(await this.readBody(req));
+      } catch (e) {
+        return this.respond(res, 400, { ok: false, message: e.message });
+      }
+      const un = this.unsealRequest(body);
+      if (un.error) return this.respond(res, un.error, { ok: false, error: 'envelope', message: un.message });
       let snapshot;
       try {
         snapshot = this.getSnapshot();
@@ -116,62 +165,35 @@ class SyncServer {
         reportError('sync-snapshot', e);
         return this.respond(res, 500, { ok: false, message: `本机快照构建失败：${e.message}` });
       }
-      return this.respond(res, 200, { ok: true, snapshot });
+      return this.respondSealed(res, { ok: true, snapshot });
     }
 
-    if (req.method === 'POST' && url === '/pairing') {
+    if (req.method === 'POST' && url === '/delta') {
       let body;
       try {
-        body = parseJson(await this.readBody(req));
+        body = JSON.parse(await this.readBody(req));
       } catch (e) {
         return this.respond(res, 400, { ok: false, message: e.message });
       }
-      this.log(`配对请求来自 ${body.deviceName || body.deviceId || 'unknown'}`);
-      if (String(body.pairingCode) === this.pairingCode) {
-        return this.respond(res, 200, { ok: true, message: 'Paired' });
-      }
-      return this.respond(res, 403, { ok: false, message: 'Invalid pairing code' });
-    }
-
-    if (req.method === 'POST' && url === '/push') {
-      let snapshot;
-      try {
-        snapshot = parseJson(await this.readBody(req));
-      } catch (e) {
-        return this.respond(res, 400, { ok: false, message: e.message });
-      }
+      const un = this.unsealRequest(body);
+      if (un.error) return this.respond(res, un.error, { ok: false, error: 'envelope', message: un.message });
+      const snapshot = un.payload && un.payload.snapshot;
       if (!snapshot || typeof snapshot !== 'object' || !('deviceName' in snapshot)) {
         return this.respond(res, 400, { ok: false, message: 'bad snapshot' });
       }
-      this.log(`收到推送：${snapshot.deviceName}（书签 ${countOf(snapshot.bookmarks)}，历史 ${countOf(snapshot.history)}）`);
       // 合并失败是本地的问题，不能让对端误以为「推成功了」，也不能报成「你的数据不对」
       try {
-        this.onRemoteSnapshot(snapshot);
+        this.onDelta({ fromDeviceId: un.from, snapshot });
       } catch (e) {
         reportError('sync-apply-push', e);
         this.log(`推送合并失败：${e.message}`);
         return this.respond(res, 500, { ok: false, message: `本机合并失败：${e.message}` });
       }
-      return this.respond(res, 200, { ok: true });
+      return this.respondSealed(res, { ok: true });
     }
 
     this.respond(res, 404, { ok: false, message: 'not found' });
   }
-}
-
-function parseJson(text) {
-  try {
-    return JSON.parse(text);
-  } catch (_) {
-    const err = new Error('请求体不是合法 JSON');
-    err.code = 'BAD_JSON';
-    throw err;
-  }
-}
-
-/** 日志里对畸形字段（字符串/对象）也要给个能看的数，别为了打日志抛异常 */
-function countOf(list) {
-  return Array.isArray(list) ? list.length : 0;
 }
 
 module.exports = { SyncServer };

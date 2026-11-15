@@ -22,6 +22,7 @@ const { TabManager, HOME_URL } = require('./tabs');
 const { MediaSniffer } = require('./media/sniffer');
 const { DownloadManager } = require('./downloads');
 const { SyncController } = require('./sync/controller');
+const { PeerStore } = require('./sync/peerstore');
 const { registerIpc } = require('./ipc');
 const { JsonStore } = require('./store');
 const diag = require('./diag');
@@ -173,7 +174,11 @@ app.whenReady().then(async () => {
     deviceId: store.meta.data.deviceId,
     mainWindow: null,
     secureStore,
+    // 已知设备表（设备名/地址/水位，无密钥可保）——普通 JSON 落盘
+    peerStore: new PeerStore(path.join(userDataDir, 'sync-peers.json')),
   });
+  // 本地数据一变 → 同步引擎 2.5s 内增量推给在线对端（引擎自启，见 sync.start）
+  store.onChange(() => sync.onLocalChange());
 
   // 先创建窗口（给 win 赋值），再把窗口注入各模块、挂 IPC 与一次性钩子
   createWindow();
@@ -184,6 +189,9 @@ app.whenReady().then(async () => {
   sync.setMainWindow(win);
 
   registerIpc({ win, store, tabManager, sync, adblock, downloads, userscripts, secureStore, dark, spaceLock, media });
+
+  // 实时同步引擎随 App 自启（设置里可关）：起服务 + mDNS + 自动重连已配对设备
+  sync.start().catch((e) => diag.reportError('sync-engine-start', e));
 
   win.webContents.once('did-finish-load', () => {
     // 提前问一次 Windows Hello 可用性并缓存，用户点独立空间时不用再等 PowerShell
@@ -213,10 +221,10 @@ app.whenReady().then(async () => {
           fs.writeFileSync(process.env.JB_SMOKE.replace('.png', '-sync.png'), syncShot.toPNG());
           console.log('[smoke] screenshots saved');
 
-          // 端到端：JB_SMOKE_SERVER=1 时启动同步服务并保持一段时间，供外部 curl 验证
+          // 端到端：JB_SMOKE_SERVER=1 时确保同步引擎在跑，供外部 curl 验证
           if (process.env.JB_SMOKE_SERVER) {
-            await sync.startServer();
-            console.log(`[smoke] server-up code=${sync.server.pairingCode}`);
+            await sync.start();
+            console.log(`[smoke] server-up port=${sync.serverPort}`);
             await new Promise((res) => setTimeout(res, Number(process.env.JB_SMOKE_HOLD_MS) || 12000));
           }
 

@@ -987,168 +987,155 @@ async function showScriptSource(s) {
 
 /** ===== 同步页（与 Android SyncScreen 对应） ===== */
 
+/** ===== 同步页（协议 v2 实时引擎，与 Android SyncScreen 对应） ===== */
+
+/** ===== 同步页（协议 v2 实时引擎：自动发现自动同步，无配对流程） ===== */
+
 function renderSyncPage(page) {
   page.appendChild(el('h1', '', '局域网同步'));
-  page.appendChild(el('p', 'muted', '手机与电脑连同一个 Wi-Fi 即可互通书签 / 历史 / 脚本 / 密码。协议与 Android 版完全一致（mDNS 发现 + JSON 快照 + LWW 合并）。'));
-  page.appendChild(el('p', 'muted', '同步固定读写主空间：独立空间的历史、Cookie、书签、密码不会经由这里发到手机上。'));
+  page.appendChild(el('p', 'muted', '手机与电脑连同一个 Wi-Fi，引擎会自动发现彼此并实时互通：书签 / 历史 / 密码（主空间与独立空间）/ 脚本，数据一变约 2.5 秒内推到对端。无需配对码。'));
+  page.appendChild(el('p', 'muted', '防明文说明：所有数据经 AES-GCM 信封加密传输（抓包看不到明文、篡改会被挡下）。这是混淆级加密——密钥内嵌在两端 App 里，不是严格保密，别拿它当秘密通道。'));
 
   const statusCard = el('div', 'card');
   page.appendChild(statusCard);
 
-  const vaultCard = el('div', 'card');
-  page.appendChild(vaultCard);
+  const spaceCard = el('div', 'card');
+  page.appendChild(spaceCard);
 
-  const actionCard = el('div', 'card');
-  page.appendChild(actionCard);
+  const devicesCard = el('div', 'card');
+  page.appendChild(devicesCard);
+
+  const addCard = el('div', 'card');
+  page.appendChild(addCard);
 
   const render = () => {
-    const s = state.sync || { phase: 'Idle', peers: [] };
-    const log = s.syncLog || {};
-    statusCard.innerHTML = `<h2 style="margin-top:0">本机：<b>${esc(s.deviceName || state.appInfo?.deviceName || 'PC')}</b></h2>`;
+    const s = state.sync || { phase: 'Off', peers: [], devices: [] };
 
-    const phaseText = {
-      Idle: '未启动', StartingServer: '正在启动服务…', ServerRunning: '服务运行中', Discovering: '正在搜索设备…',
-      Connecting: '正在连接…', Connected: '已连接对端', Syncing: `正在同步（${s.direction === 'pull' ? '拉取' : '推送'}）…`,
-      Error: `出错了：${s.error || ''}`,
-    }[s.phase] || s.phase;
-
-    statusCard.appendChild(el('p', 'status-line', `状态：${phaseText}${s.port ? `，端口 ${s.port}` : ''}`));
-    if (log.lastPull) statusCard.appendChild(el('p', 'status-line', `上次拉取：${fmtDate(log.lastPull)}（来自 ${esc(log.lastPeer || '')}）`));
-    if (log.lastPush) statusCard.appendChild(el('p', 'status-line', `上次推送：${fmtDate(log.lastPush)}（发往 ${esc(log.lastPeer || '')}）`));
-
-    if (s.phase === 'ServerRunning' || s.serverRunning) {
-      statusCard.appendChild(el('p', 'status-line', '在手机 JustBrowse → 局域网同步 → 搜索设备，找到本机后输入下面的配对码：'));
-      statusCard.appendChild(el('div', 'sync-code', esc(s.pairingCode || '')));
-      statusCard.appendChild(el('p', 'status-line', '要说清楚的边界：配对码只挡「配对」这一步，/snapshot 与 /push 这两个端点在这套协议里不带鉴权（Android 端同样如此）。所以服务开着的时候，同网段的设备不输配对码也拉得走这份主空间快照，也推得进数据 —— 用完请点下面的「停止服务」，别让它一直开着。'));
-    }
-
-    // 密码 vault
-    vaultCard.innerHTML = `<div class="row">
-      <div class="grow"><b>同步密码库</b><div class="muted">开启后推送/拉取会携带密码库（AES-GCM 加密，两端需相同口令；口令不落盘）</div></div>
-      <label class="switch"><input type="checkbox" id="sync-vault-sw" ${state.vaultInclude ? 'checked' : ''}><span class="track"></span></label>
-    </div>`;
-    const vaultRow = el('div');
-    if (state.vaultInclude) {
-      const row = el('div', 'row');
-      row.style.marginTop = '10px';
-      const pass = el('input');
-      pass.type = 'password';
-      pass.placeholder = '同步口令（两端一致）';
-      pass.value = state.vaultPassphrase || '';
-      pass.style.cssText = 'flex:1;height:32px;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:0 10px;outline:none;user-select:text';
-      pass.oninput = () => { state.vaultPassphrase = pass.value; pushVault(); };
-      const gen = el('button', 'btn ghost', '生成口令');
-      gen.onclick = async () => {
-        state.vaultPassphrase = await jbi.invoke('sync:generatePassphrase', {});
-        pass.value = state.vaultPassphrase;
-        pushVault();
-      };
-      row.appendChild(pass);
-      row.appendChild(gen);
-      vaultRow.appendChild(row);
-    }
-    vaultCard.appendChild(vaultRow);
-    vaultCard.querySelector('#sync-vault-sw').onchange = (e) => {
-      state.vaultInclude = e.target.checked;
-      if (!state.vaultInclude) state.vaultPassphrase = '';
-      pushVault();
-      render();
+    // ===== 引擎状态 =====
+    statusCard.innerHTML = `<h2 style="margin-top:0">实时同步引擎</h2>
+      <div class="row"><div class="grow"><b>${esc(s.deviceName || state.appInfo?.deviceName || 'PC')}</b>
+      <div class="muted">${s.engineOn
+        ? `运行中${s.serverPort ? `，端口 ${s.serverPort}` : ''}，自动发现同网段的 JustBrowse 设备`
+        : '已关闭（打开后与局域网内的 JustBrowse 设备自动同步）'}</div></div>
+      <label class="switch"><input type="checkbox" id="sync-auto-sw" ${s.auto !== false ? 'checked' : ''}><span class="track"></span></label></div>`;
+    statusCard.querySelector('#sync-auto-sw').onchange = (e) => {
+      jbi.invoke('sync:setAuto', { enabled: e.target.checked }).then(render);
     };
-
-    // 操作区
-    actionCard.innerHTML = '';
-    if (s.phase === 'Idle' || s.phase === 'Error') {
-      const b1 = el('button', 'btn', '作为发送端启动（让手机连电脑）');
-      b1.onclick = () => jbi.invoke('sync:startServer', {});
-      const b2 = el('button', 'btn ghost', '搜索局域网设备（电脑连手机）');
-      b2.style.marginLeft = '8px';
-      b2.onclick = () => jbi.invoke('sync:startDiscovery', {});
-      actionCard.appendChild(b1);
-      actionCard.appendChild(b2);
+    if (s.mdnsError) {
+      const p = el('p', 'status-line', `局域网发现不可用（${esc(s.mdnsError)}）：可在下面手输对端 IP 添加设备，服务本身在跑。`);
+      p.style.color = 'var(--warning, #c88)';
+      statusCard.appendChild(p);
     }
-    if (s.phase === 'ServerRunning') {
-      const stop = el('button', 'btn danger', '停止服务');
-      stop.onclick = () => jbi.invoke('sync:stopServer', {});
-      actionCard.appendChild(stop);
-    }
-    if (s.phase === 'Discovering') {
-      const stop = el('button', 'btn ghost', '停止搜索');
-      stop.onclick = () => jbi.invoke('sync:stopDiscovery', {});
-      actionCard.appendChild(stop);
-    }
-    if (s.phase === 'Error' && s.error) {
-      actionCard.appendChild(el('p', 'status-line', '')).style.color = 'var(--danger)';
+    if (s.lastError) {
+      const p = el('p', 'status-line', esc(s.lastError));
+      p.style.color = 'var(--danger)';
+      statusCard.appendChild(p);
     }
 
-    // 发现的设备
-    if (s.peers?.length) {
-      actionCard.appendChild(el('h2', '', '发现的设备'));
-      for (const p of s.peers) {
+    // ===== 空间开关 =====
+    const spaces = s.spaces || { MAIN: true, PRIVATE: true };
+    spaceCard.innerHTML = '<h2 style="margin-top:0">同步哪些数据</h2>';
+    const mkSpaceRow = (key, label, sub) => {
+      const row = el('div', 'row');
+      row.innerHTML = `<div class="grow"><b>${label}</b><div class="muted">${sub}</div></div>
+        <label class="switch"><input type="checkbox" ${spaces[key] !== false ? 'checked' : ''}><span class="track"></span></label>`;
+      row.querySelector('input').onchange = (e) => {
+        jbi.invoke('sync:setSpace', { space: key, enabled: e.target.checked }).then(render);
+      };
+      spaceCard.appendChild(row);
+    };
+    mkSpaceRow('MAIN', '主空间', '书签、历史、密码');
+    mkSpaceRow('PRIVATE', '独立空间', '独立空间自己的书签、历史、密码（同样加密传输，落到对端的独立空间）');
+    spaceCard.appendChild(el('p', 'muted', '油猴脚本两端全局共享，不分区。密码在两端的落盘仍是各自加密（电脑 DPAPI、手机 Keystore）。'));
+
+    // ===== 已知设备 =====
+    devicesCard.innerHTML = '<h2 style="margin-top:0">设备</h2>';
+    const devices = s.devices || [];
+    if (!devices.length) {
+      devicesCard.appendChild(el('p', 'muted', '还没发现设备。两端都开着本页引擎就会自动接上；搜不到时在下面手输对端 IP。'));
+    }
+    for (const p of devices) {
+      const row = el('div', 'list-item peer-item');
+      const status = p.ignored
+        ? '<span class="muted">已忽略</span>'
+        : (p.connected
+          ? '<span style="color:var(--ok, #4a4)">● 在线</span>'
+          : '<span class="muted">○ 离线</span>');
+      row.innerHTML = `<div class="li-main"><div class="li-title">🔗 ${esc(p.deviceName || p.deviceId)}</div>
+        <div class="li-sub">${esc(p.host || '?')}:${p.port || '?'} · ${status}${p.lastSyncAt && !p.ignored ? ` · 上次同步 ${fmtDate(p.lastSyncAt)}` : ''}${p.lastError && !p.ignored ? ` · <span style="color:var(--danger)">${esc(p.lastError)}</span>` : ''}</div></div>`;
+      if (!p.ignored) {
+        const syncBtn = el('button', 'btn', '立即同步');
+        syncBtn.onclick = async () => { await jbi.invoke('sync:syncNow', {}); render(); };
+        const ignoreBtn = el('button', 'btn ghost', '忽略');
+        ignoreBtn.style.marginLeft = '8px';
+        ignoreBtn.onclick = async () => { await jbi.invoke('sync:setIgnored', { deviceId: p.deviceId, ignored: true }); render(); };
+        row.appendChild(syncBtn);
+        row.appendChild(ignoreBtn);
+      } else {
+        const restoreBtn = el('button', 'btn ghost', '恢复同步');
+        restoreBtn.onclick = async () => { await jbi.invoke('sync:setIgnored', { deviceId: p.deviceId, ignored: false }); render(); };
+        row.appendChild(restoreBtn);
+      }
+      devicesCard.appendChild(row);
+    }
+    if (s.lastStats) {
+      const st = el('div', 'sync-stats');
+      st.innerHTML = `<span>上次合并：书签 +${s.lastStats.bookmarks}</span><span>历史 +${s.lastStats.history}</span><span>密码 +${s.lastStats.passwords}</span><span>脚本 +${s.lastStats.scripts}</span>${(s.lastStats.errors || []).length ? `<span style="color:var(--danger)">部分失败：${esc(s.lastStats.errors.join('；'))}</span>` : ''}`;
+      devicesCard.appendChild(st);
+    }
+
+    // ===== 手动添加 + 发现中的设备 =====
+    addCard.innerHTML = '';
+    const head = el('h2', '', '添加设备');
+    head.style.marginTop = '0';
+    addCard.appendChild(head);
+
+    const discovered = (s.peers || []).filter((p) => !(s.devices || []).some((q) => !q.ignored && q.host === p.host && q.port === p.port));
+    if (s.engineOn && discovered.length) {
+      for (const p of discovered) {
         const row = el('div', 'list-item peer-item');
         row.innerHTML = `<div class="li-main"><div class="li-title">📱 ${esc(p.name)}</div><div class="li-sub">${esc(p.host)}:${p.port}</div></div>`;
-        const connect = el('button', 'btn', '连接');
-        connect.onclick = () => promptPair(p);
-        row.appendChild(connect);
-        actionCard.appendChild(row);
+        const useBtn = el('button', 'btn', '填入');
+        useBtn.onclick = () => {
+          const host = addCard.querySelector('#sync-add-host');
+          const port = addCard.querySelector('#sync-add-port');
+          if (host) host.value = p.host;
+          if (port) port.value = String(p.port);
+        };
+        row.appendChild(useBtn);
+        addCard.appendChild(row);
       }
     }
 
-    // 已配对对端
-    if (s.phase === 'Connected' || s.phase === 'Syncing') {
-      const peerName = s.peerName || (s.peer ? `${s.peer.host}:${s.peer.port}` : '对端设备');
-      actionCard.appendChild(el('h2', '', `已连接：${esc(peerName)}`));
-      const b1 = el('button', 'btn', '⬇ 拉取并合并（手机 → 电脑）');
-      b1.onclick = () => jbi.invoke('sync:pull', {});
-      const b2 = el('button', 'btn ghost', '⬆ 推送到远端（电脑 → 手机）');
-      b2.style.marginLeft = '8px';
-      b2.onclick = () => jbi.invoke('sync:push', {});
-      actionCard.appendChild(b1);
-      actionCard.appendChild(b2);
-      if (s.lastStats) {
-        const st = el('div', 'sync-stats');
-        st.innerHTML = `<span>书签 +${s.lastStats.bookmarks}</span><span>历史 +${s.lastStats.history}</span><span>脚本 +${s.lastStats.scripts}</span><span>密码 +${s.lastStats.passwords}</span>${s.lastStats.vaultSkipped ? '<span style="color:var(--danger)">密码库已跳过（未设置口令）</span>' : ''}${s.lastStats.vaultFailed ? '<span style="color:var(--danger)">密码库解密失败（口令不一致？）</span>' : ''}`;
-        actionCard.appendChild(st);
-      }
-    }
-  };
+    const tip = el('p', 'muted', '正常情况不用管这里：设备会被自动发现。搜不到（组播被挡/跨网段）时手输对端 IP，端口留空自动探测。');
+    addCard.appendChild(tip);
 
-  function pushVault() {
-    jbi.invoke('sync:setVault', { include: state.vaultInclude, passphrase: state.vaultPassphrase || null });
-  }
-
-  function promptPair(peer) {
-    const mask = el('div', 'modal-mask');
-    const modal = el('div', 'modal');
-    modal.appendChild(el('h3', '', `连接 ${esc(peer.name)}`));
-    modal.appendChild(el('p', 'muted', `请输入 ${esc(peer.host)} 上显示的 6 位配对码`));
-    const field = el('div', 'field');
-    field.style.marginTop = '10px';
-    const input = el('input');
-    input.placeholder = '6 位数字配对码';
-    input.maxLength = 6;
-    input.style.cssText = 'font-size:20px;letter-spacing:6px;text-align:center;height:44px;user-select:text';
-    field.appendChild(input);
-    modal.appendChild(field);
-    const row = el('div', 'row');
-    const cancel = el('button', 'btn ghost', '取消');
-    cancel.onclick = () => mask.remove();
-    const ok = el('button', 'btn', '配对');
-    ok.onclick = async () => {
-      if (input.value.length !== 6) return toast('请输入 6 位配对码', true);
-      await jbi.invoke('sync:selectPeer', { host: peer.host, port: peer.port, name: peer.name });
-      await jbi.invoke('sync:connect', { host: peer.host, port: peer.port, code: input.value });
-      mask.remove();
+    const row2 = el('div', 'row');
+    const host = el('input');
+    host.id = 'sync-add-host';
+    host.placeholder = '对端 IP，如 192.168.1.23';
+    host.style.cssText = 'flex:1.6;height:32px;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:0 10px;outline:none;user-select:text';
+    const port = el('input');
+    port.id = 'sync-add-port';
+    port.placeholder = '端口(可选)';
+    port.maxLength = 5;
+    port.style.cssText = 'flex:1;height:32px;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:0 10px;outline:none;user-select:text';
+    const addBtn = el('button', 'btn', '添加');
+    addBtn.style.marginLeft = '8px';
+    addBtn.onclick = async () => {
+      if (!host.value.trim()) return toast('请输入对端 IP', true);
+      addBtn.disabled = true;
+      const resp = await jbi.invoke('sync:addPeer', { host: host.value.trim(), port: Number(port.value) || 0 });
+      addBtn.disabled = false;
+      if (!resp?.ok) toast(resp?.message || '添加失败', true);
+      else toast('已添加，正在同步…');
+      render();
     };
-    row.appendChild(cancel);
-    row.appendChild(ok);
-    modal.appendChild(row);
-    mask.appendChild(modal);
-    mask.onclick = (e) => { if (e.target === mask) mask.remove(); };
-    document.body.appendChild(mask);
-    setTimeout(() => input.focus(), 50);
-  }
-
-  render();
+    row2.appendChild(host);
+    row2.appendChild(port);
+    row2.appendChild(addBtn);
+    addCard.appendChild(row2);
+  };
 }
 
 /** ===== 设置页 ===== */

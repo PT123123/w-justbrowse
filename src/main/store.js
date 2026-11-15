@@ -234,6 +234,9 @@ class DataStore {
       downloadPath: '',               // 空 = 系统下载目录
       mediaSniffing: true,           // 视频嗅探（网络层收集 + 页面层扫描）
       easyListFetchedAt: 0,
+      syncAuto: true,                // 局域网同步引擎随 App 自启（协议 v2 实时同步）
+      syncSpaceMain: true,           // 主空间数据参与同步
+      syncSpacePrivate: true,        // 独立空间数据参与同步
     });
 
     this._historyStores = new Map();
@@ -245,6 +248,20 @@ class DataStore {
 
     // 密码库由 SecureStore 管理（加密落盘），按空间各一份
     this._passwords = { [SPACE_MAIN]: [], [SPACE_PRIVATE]: [] };
+
+    /** 同步引擎的变更钩子：写方法 → notifyChange(space, kind) → onChange 的订阅者 */
+    this._changeListeners = [];
+  }
+
+  /** 订阅数据变更（同步引擎用）。fn(space, kind)，kind ∈ bookmarks|history|passwords|scripts */
+  onChange(fn) {
+    if (typeof fn === 'function') this._changeListeners.push(fn);
+  }
+
+  notifyChange(space, kind) {
+    for (const fn of this._changeListeners) {
+      try { fn(space, kind); } catch (e) { console.error('[store] change listener 失败:', e.message); }
+    }
   }
 
   historyStore(space = SPACE_MAIN) {
@@ -290,6 +307,7 @@ class DataStore {
     if (idx >= 0) items[idx] = entity;
     else items.push(entity);
     store.saveSoon();
+    this.notifyChange(space, 'bookmarks');
     return entity;
   }
 
@@ -311,6 +329,7 @@ class DataStore {
     this.bookmarkStore(space).update((d) => {
       d.items = d.items.filter((x) => x.id !== id);
     });
+    this.notifyChange(space, 'bookmarks');
   }
 
   isBookmarked(url, space = SPACE_MAIN) {
@@ -393,6 +412,7 @@ class DataStore {
       });
     }
     store.saveSoon();
+    this.notifyChange(space, 'history');
     // 记账之后顺带修剪：不修就只进不出，攒几年后一次落盘要重写十几兆。
     // 留出 200 条余量再修，免得每来一条新地址都排一次两万条
     if (items.length > HISTORY_LIMIT + 200) this.pruneHistory(space);
@@ -422,6 +442,7 @@ class DataStore {
     if (idx >= 0) items[idx] = entity;
     else items.push(entity);
     store.saveSoon();
+    this.notifyChange(space, 'history');
   }
 
   /**
@@ -460,6 +481,7 @@ class DataStore {
     }
     store.saveSoon();
     this.pruneHistory(space);
+    this.notifyChange(space, 'history');
     return { added, merged };
   }
 
@@ -467,12 +489,14 @@ class DataStore {
     this.historyStore(space).update((d) => {
       d.items = d.items.filter((x) => x.id !== id);
     });
+    this.notifyChange(space, 'history');
   }
 
   clearHistory(before = 0, space = SPACE_MAIN) {
     this.historyStore(space).update((d) => {
       d.items = before ? d.items.filter((x) => x.visitedAt >= before) : [];
     });
+    this.notifyChange(space, 'history');
   }
 
   pruneHistory(space = SPACE_MAIN) {
@@ -496,11 +520,13 @@ class DataStore {
     const idx = list.findIndex((x) => x.id === entry.id);
     if (idx >= 0) list[idx] = entry;
     else list.push(entry);
+    this.notifyChange(space, 'passwords');
     return entry;
   }
 
   deletePassword(id, space = SPACE_MAIN) {
     this.setPasswords(this.listPasswords(space).filter((x) => x.id !== id), space);
+    this.notifyChange(space, 'passwords');
   }
 
   findPasswordsByOrigin(origin, space = SPACE_MAIN) {
@@ -525,6 +551,7 @@ class DataStore {
     if (idx >= 0) items[idx] = { ...items[idx], ...script };
     else items.push(script);
     this.scripts.saveSoon();
+    this.notifyChange(null, 'scripts');
     return script;
   }
 
@@ -532,6 +559,7 @@ class DataStore {
     this.scripts.update((d) => {
       d.items = d.items.filter((x) => x.id !== id);
     });
+    this.notifyChange(null, 'scripts');
   }
 
   setScriptEnabled(id, enabled) {
@@ -539,6 +567,7 @@ class DataStore {
     if (s) {
       s.enabled = enabled;
       this.scripts.saveSoon();
+      this.notifyChange(null, 'scripts');
     }
   }
 

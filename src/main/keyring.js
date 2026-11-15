@@ -66,6 +66,13 @@ async function createKeyRing(dir) {
       if (!ciphers.has(id)) ciphers.set(id, makeCipher(r.key, `JustBrowse/private/${name}`));
       return ciphers.get(id);
     },
+    /** 任意私密文件的信封（如同步配对表）；主密钥不可用时返回 null，调用方自己决定降级行为 */
+    fileCipher(name) {
+      if (!r.key) return null;
+      const id = `file:${name}`;
+      if (!ciphers.has(id)) ciphers.set(id, makeCipher(r.key, `JustBrowse/file/${name}`));
+      return ciphers.get(id);
+    },
   };
 }
 

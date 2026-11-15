@@ -1,14 +1,19 @@
 'use strict';
 /**
- * 同步客户端 — core/sync/SyncClient.kt 等价实现（fetch + 10s 超时）。
- * kotlinx.serialization 客户端 ignoreUnknownKeys=true，PC 侧多发字段安全。
+ * 同步客户端 — 协议 v2（信封加密，混淆级：密钥内嵌两端 App）。
+ * Android 端 kotlinx.serialization ignoreUnknownKeys=true，PC 侧多发字段安全。
+ *
+ * 所有数据请求都是「信封进、信封出」：请求体 = seal(from, payload)，
+ * 响应体 = open(envelope) 解出（密钥两端内建，无需协商）。
  */
 
 const TIMEOUT = 10000;
+const SNAPSHOT_TIMEOUT = 20000;
+const crypto = require('./crypto');
 
-async function request(method, url, body) {
+async function request(method, url, body, timeoutMs = TIMEOUT) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method,
@@ -25,44 +30,63 @@ async function request(method, url, body) {
   }
 }
 
+/** 解响应信封；失败抛异常（调用方按失败处理） */
+function openEnvelope(json) {
+  if (!json || json.v !== crypto.PROTOCOL_VERSION) throw new Error('响应不是 v2 信封');
+  return crypto.open(json);
+}
+
 module.exports = {
-  async healthCheck(host, port) {
+  TIMEOUT,
+
+  /** 健康检查 → {app, protocolVersion, deviceId, deviceName} | null */
+  async health(host, port) {
     try {
       const r = await request('GET', `http://${host}:${port}/health`);
-      return r.status === 200;
+      if (r.status === 200 && r.json && r.json.app === 'justbrowse') return r.json;
+      return null;
     } catch (_) {
-      return false;
+      return null;
     }
   },
 
-  /** 配对请求 → { ok, message } */
-  async pair(host, port, { deviceId, deviceName, pairingCode }) {
+  /** 兼容旧名：只探活 */
+  async healthCheck(host, port) {
+    return (await this.health(host, port)) !== null;
+  },
+
+  /**
+   * 拉取对端快照（信封）。成功 → { snapshot }，失败 → { error, message }。
+   * 注意：/snapshot 用 POST（信封要有请求体），与 v1 的 GET 不同。
+   */
+  async pullSnapshot(host, port, from) {
     try {
-      const r = await request('POST', `http://${host}:${port}/pairing`, { deviceId, deviceName, pairingCode });
-      return r.json || { ok: false, message: `HTTP ${r.status}` };
+      const envelope = crypto.seal(from, {});
+      const r = await request('POST', `http://${host}:${port}/snapshot`, envelope, SNAPSHOT_TIMEOUT);
+      if (r.status !== 200 || !r.json) {
+        return { error: r.status === 426 ? 'version' : 'http', message: r.json?.message || `HTTP ${r.status}` };
+      }
+      const payload = openEnvelope(r.json);
+      if (!payload.ok || !payload.snapshot) return { error: 'bad', message: '响应缺少快照' };
+      return { snapshot: payload.snapshot };
     } catch (e) {
-      return { ok: false, message: e.message };
+      return { error: 'transport', message: e.message };
     }
   },
 
-  /** 拉取远端快照 → SyncSnapshot | null */
-  async pullSnapshot(host, port) {
+  /** 推送快照（增量或全量，对端 LWW 幂等合并）→ { ok } | { error, message } */
+  async pushSnapshot(host, port, from, snapshot) {
     try {
-      const r = await request('GET', `http://${host}:${port}/snapshot`);
-      if (r.status === 200 && r.json?.ok) return r.json.snapshot;
-      return null;
-    } catch (_) {
-      return null;
-    }
-  },
-
-  /** 推送本地快照 */
-  async pushSnapshot(host, port, snapshot) {
-    try {
-      const r = await request('POST', `http://${host}:${port}/push`, snapshot);
-      return r.status === 200;
-    } catch (_) {
-      return false;
+      const envelope = crypto.seal(from, { snapshot });
+      const r = await request('POST', `http://${host}:${port}/delta`, envelope, SNAPSHOT_TIMEOUT);
+      if (r.status !== 200 || !r.json) {
+        return { error: r.status === 426 ? 'version' : 'http', message: r.json?.message || `HTTP ${r.status}` };
+      }
+      const payload = openEnvelope(r.json);
+      if (!payload.ok) return { error: 'bad', message: '对端拒收' };
+      return { ok: true };
+    } catch (e) {
+      return { error: 'transport', message: e.message };
     }
   },
 };
