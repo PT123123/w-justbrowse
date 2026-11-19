@@ -6,8 +6,8 @@
  * CryptUnprotectData 的 P/Invoke，数据与熵都按 base64 进出，明文密钥绝不出这个进程。
  *
  * 为什么是 DPAPI 而不是「问用户要 Windows 密码」：应用拿不到也验不了登录口令
- * （本机实测 advapi32!LogonUser 对 `ted` 的空密码与任意密码都返回 1326，
- * 这台机器是 passwordless 的微软账户登录，压根没有可供校验的 Windows 密码）。
+ * （本机实测 advapi32!LogonUser 对空密码与任意密码都返回 1326，
+ * 当前账户是 passwordless 的微软账户登录，压根没有可供校验的 Windows 密码）。
  * DPAPI 的当前用户主密钥正是「登录成功」这件事的产物：换账户、拔盘、别人远程读文件都解不开，
  * 而本人登录着就不必再输第二次密钥。
  *

@@ -240,7 +240,7 @@ function finish() {
   check('历史用的是来源的时间戳，没有一条被盖成「刚刚」（导入不重新盖章）',
     newest < Date.now() - 60000 && hiItems.every((h) => h.visitedAt > 0),
     { 最新一条: new Date(newest).toISOString(), 最旧一条: new Date(Math.min(...hiItems.map((h) => h.visitedAt))).toISOString() });
-  check('落盘的书签带着来源的文件夹路径（本机 Brave 那 31 条都在「书签栏」，两层嵌套由离线门覆盖）',
+  check('落盘的书签带着来源的文件夹路径（导入的书签都在「书签栏」，两层嵌套由离线门覆盖）',
     bmItems.length === mainBm && bmItems.every((i) => typeof i.folder === 'string' && i.folder.startsWith('书签栏')),
     { 分组: [...new Set(bmItems.map((i) => i.folder))].length, 空文件夹数: 2 });
 

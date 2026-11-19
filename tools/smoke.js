@@ -3,7 +3,7 @@
  * 真环境验收 — 启动真实 Electron（独立沙箱 userData + 本地 HTTP 站点），用 CDP 驱动，
  * 逐条量出数字：默认深色、网页强制深色的 light/dark 双臂、独立空间验证锁的两档（跟随 Windows 登录 / PIN，
  * 含 Windows Hello 可用性、DPAPI 主密钥真取到、独立空间落盘是密文）、
- * 主空间与独立空间的 Cookie / 历史 / 脚本 / 广告过滤隔离、越界切空间、GM_openInTab 归属、
+ * 主空间与独立空间的 Cookie / 历史 / 脚本 / 广告过滤隔离、切空间整批销毁、越界切空间、GM_openInTab 归属、
  * 「启用 JavaScript」「载入图片」「Do Not Track」「页面缩放」「广告过滤」「默认搜索引擎」各开关的开/关双臂、
  * 「深色变体」的界面底色、关脚本标签里网页强制深色的加与撤（撤走 CDP 的 DOM 域，加只能等重新加载）。
  * 起进程前先验 CDP 端口是空的：上一轮跑剩的 electron 占着端口的话，这一轮每个「目标」都来自那个旧实例。
@@ -714,7 +714,7 @@ async function main() {
 
   // 8) 空间隔离：Cookie / 历史 独立，脚本与广告过滤照旧
   const privSpace = await host.bridge('space:get');
-  check('已在独立空间（标签不销毁，另一空间的视图只是摘掉）', privSpace.space === 'PRIVATE' && privSpace.label === '独立空间', privSpace);
+  check('已在独立空间（切进来时主空间的标签已整批销毁）', privSpace.space === 'PRIVATE' && privSpace.label === '独立空间', privSpace);
   check('chrome UI 挂上 space-private', await host.evaluate('document.body.classList.contains("space-private")'));
   check('标签条只剩独立空间的标签', await host.evaluate('document.querySelectorAll("#tabstrip .tab").length') >= 1);
 
@@ -733,6 +733,8 @@ async function main() {
   check('独立空间历史只记自己的', privUrls.some((u) => u.includes('arm=private')) && !privUrls.some((u) => u.includes('arm=main')), privUrls);
 
   // 9) 切回主空间：另一份历史 + 主空间 Cookie 原样还在
+  const privTargetAlive = (await listTargets()).some((t) => t.type === 'page' && /arm=private/.test(t.url));
+  checkControl('切走之前独立空间的页面确实在跑（下面「没了」才有意义）', privTargetAlive === true);
   await host.bridge('space:switch', { target: 'MAIN' });
   check('切回主空间', await host.evaluate('document.body.classList.contains("space-private")') === false);
   const mainHistory = await host.bridge('history:list', { limit: 500 });
@@ -746,13 +748,20 @@ async function main() {
   const main2 = await CdpSession.open(main2Target.webSocketDebuggerUrl);
   const main2Probe = await readProbe(main2);
   check('主空间 Cookie 桶不含独立空间写入', main2Probe.cookie === 'jbmark=main2', main2Probe.cookie);
-  const mainTabId = await host.evaluate('state.tabs.find((t) => /arm=main2/.test(t.url))?.id');
 
-  // 10) 独立空间的标签在切换后仍活着（不是无痕那种一次性）
+  // 10) 空间二选一：切走时另一边整批销毁（页面进程一起关，后台不会还有视频在播）
+  const privTargetGone = await waitUntil(async () => {
+    const list = await listTargets();
+    return list.some((t) => t.type === 'page' && /arm=private/.test(t.url)) ? null : true;
+  }, 15000, '切回主空间后独立空间页面目标消失').catch(() => false);
+  check('切回主空间后，独立空间原来的页面被销毁（CDP 目标都没了）', privTargetGone === true);
+  const mainOnly = await host.evaluate('state.tabs.map((t) => t.url)');
+  check('标签条上只剩主空间自己的标签', mainOnly.length >= 1 && mainOnly.every((u) => !/arm=private/.test(u)), mainOnly.slice(0, 6));
+
   const backToPriv = await host.bridge('space:switch', { target: 'PRIVATE', pin: PRIV_PIN });
   check('再次用 PIN 进入独立空间', backToPriv.space === 'PRIVATE' && !backToPriv.denied, backToPriv);
-  const stillAlive = await privArm.sess.evaluate('document.getElementById("gm-ran")?.textContent');
-  check('切回独立空间后原标签页面还在（持久空间）', stillAlive === 'gm-ran');
+  const privOnlyTabs = await host.evaluate('state.tabs.map((t) => t.url)');
+  check('切回独立空间时主空间标签已销毁，重新给一个主页', privOnlyTabs.length === 1 && privOnlyTabs[0] === 'jb://home', privOnlyTabs);
   const privTabId = await host.evaluate('state.activeId');
 
   // 11) 设置页的锁卡片：状态说得清、Hello 结果看得见
@@ -803,13 +812,14 @@ async function main() {
   check('之前写进独立空间那条书签还在', canary.some((b) => b.url === SECRET_URL), canary.map((b) => b.url));
   await host.bridge('space:switch', { target: 'MAIN' });
 
-  // 12) 越界切空间：直接 activate 一个独立空间的标签，不许把当前空间带过去
+  // 12) 越界切空间：拿另一空间（此刻已销毁）的标签 id 来 activate，不许把当前空间带过去
+  const mainHomeId = await host.evaluate('state.activeId');
   await host.bridge('tabs:action', { cmd: 'activate', id: privTabId });
   const afterCross = await host.bridge('space:get');
-  check('直接 activate 独立空间的标签被拒，仍停在主空间',
+  check('拿已销毁标签的 id 来 activate 被无视，仍停在主空间',
     afterCross.space === 'MAIN' && (await host.evaluate('document.body.classList.contains("space-private")')) === false, afterCross);
   const activeNow = await host.evaluate('state.activeId');
-  check('跨空间 activate 也没换掉当前标签', activeNow === mainTabId, { mainTabId, activeNow });
+  check('跨空间 activate 也没换掉当前标签', activeNow === mainHomeId, { mainHomeId, activeNow });
 
   // 13) GM_openInTab 跟着调用方走：无痕标签开出来的还是无痕
   await host.bridge('tabs:action', { cmd: 'new', url: `http://127.0.0.1:${PORT}/gmopen?from=maininc`, incognito: true });
@@ -818,22 +828,21 @@ async function main() {
   const gmInc = await waitUntil(() => host.evaluate('state.tabs.find((t) => /arm=open-maininc/.test(t.url)) || null'), 20000, 'GM 开出的标签');
   check('无痕标签里 GM_openInTab 开出的标签仍是无痕', gmInc?.incognito === true && gmInc?.space === 'MAIN', { incognito: gmInc?.incognito, space: gmInc?.space });
 
-  // 14) 主空间后台标签跑脚本时当前空间已是独立空间：新标签要落回主空间
+  // 14) 空间二选一：切进独立空间后，主空间连无痕标签一起销毁（不在后台继续跑、继续出声）
+  const incogAlive = await waitUntil(async () => {
+    const list = await listTargets();
+    return list.some((t) => t.type === 'page' && /from=maininc/.test(t.url)) ? true : null;
+  }, 15000, '切空间前无痕载体页目标在').catch(() => false);
+  checkControl('切空间前那条无痕页面确实在跑（下面的「没了」才有意义）', incogAlive === true);
   await host.bridge('space:switch', { target: 'PRIVATE' });  // 已降到「跟随 Windows 登录」档，不交凭证
-  const base = await host.evaluate('({ ...state.tabCountBySpace })');
-  checkControl('基线标签数拿得到（两个空间各有）', base.MAIN >= 1 && base.PRIVATE >= 1, base);
-  await host.bridge('tabs:action', { cmd: 'navigate', id: mainTabId, url: `http://127.0.0.1:${PORT}/gmopen?from=mainbg` });
-  const after = await waitUntil(async () => {
-    const c = await host.evaluate('({ ...state.tabCountBySpace })');
-    return c.MAIN > base.MAIN ? c : null;
-  }, 20000, '后台主空间标签开出的新标签计入主空间');
-  check('脚本开出的标签落回它自己的空间，没混进当前独立空间', after.MAIN === base.MAIN + 1 && after.PRIVATE === base.PRIVATE, { base, after });
+  const privNow = await host.evaluate('state.tabs.map((t) => t.url)');
+  check('进入独立空间后标签条只剩独立空间自己的标签', privNow.length >= 1 && privNow.every((u) => !/maininc|open-maininc/.test(u)), privNow.slice(0, 6));
+  const incogGone = await waitUntil(async () => {
+    const list = await listTargets();
+    return list.some((t) => t.type === 'page' && /arm=open-maininc|from=maininc/.test(t.url)) ? null : true;
+  }, 15000, '切走后主空间与无痕页面目标消失').catch(() => false);
+  check('主空间连同无痕标签整批销毁：页面目标没了，后台不会再出帧/出声', incogGone === true);
   await host.bridge('space:switch', { target: 'MAIN' });
-  const strip = await host.evaluate('state.tabs.map((t) => t.url)');
-  check('那条标签挂在主空间的标签条上，当前活动标签没被抢走', strip.some((u) => /arm=open-mainbg/.test(u)), strip.slice(0, 6));
-  // 后台标签没挂进窗口 → 没有 CDP 页面目标，加载与否只能看它自己记的历史
-  const mainHist2 = (await host.bridge('history:list', { limit: 500 })).map((h) => h.url);
-  check('后台标签不显示也照样加载（主空间历史里有它）', mainHist2.some((u) => /arm=open-mainbg/.test(u)), mainHist2.slice(0, 6));
 
   // 15) 「启用 JavaScript」双臂：先立 control（开着时脚本会跑），再关掉量它真的不跑。
   //     实测：脚本被 CDP 关掉后，wc.executeJavaScript 与 CDP 的 Runtime.evaluate 都跑不动，
@@ -1157,8 +1166,8 @@ async function main() {
   const copyBad = await host.bridge('sniff:action', { cmd: 'copy', url: 'blob:http://127.0.0.1:1/abc', tabId: reView.tabId });
   check('blob 地址点「复制」被挡下并说清为什么帮不上', copyBad.ok === false && /页面内对象地址/.test(copyBad.error), copyBad);
   const crossBad = await host.bridge('sniff:action', { cmd: 'play', url: MP4_URL, tabId: privTabId });
-  check('拿着别一个空间的标签 id 来点「播放」会被拒（清单过期也不许绕开识别锁）',
-    crossBad.ok === false && /不属于当前空间/.test(crossBad.error), crossBad);
+  check('拿着已销毁标签的 id 来点「播放」会被拒（切空间销毁后清单里的 id 就过期了）',
+    crossBad.ok === false && /原标签已关闭/.test(crossBad.error), crossBad);
 
   const clipWas = readClipboard();
   const CANARY = `jb-clip-canary-${Date.now()}`;

@@ -12,9 +12,9 @@
 | 书签 | `bookmarks.json`（明文） | `bookmarks-private.json`（**密文**） |
 | 密码 | `passwords.bin` | `passwords-private.bin`（同一把主密钥） |
 | 油猴脚本库、广告过滤、设置 | 全局共享，两个空间都用同一份 | 同左 |
-| 标签 | 属于某个空间，切换时只换显示、**不销毁**（页面状态保留） | 同左 |
+| 标签 | 属于某个空间，**两个空间二选一**：切换时把离开那一边的标签整批销毁（页面进程一起关，后台不会继续播放） | 同左 |
 
-- 顶栏最左边的胶囊按钮就是空间开关（`主空间` / `🔒 独立空间`），悬停文字里带着另一侧的标签数，末尾按当前档位写明「· 要输 PIN」或「· 跟着 Windows 登录」；点它切过去时 chrome 会整体换成紫色调，一眼看得出当前在哪个空间。它写的是「我在哪个空间」，不是「点这里去哪儿」——想找一行「独立空间」的人看不见它，所以菜单 `⋮` 里也挂了一项写动作的入口（在主空间写「🔒 进入独立空间」，在独立空间写「切回主空间」），走的是同一条 `space:switch`，该验的那一步一样不少。目前没有快捷键。设置页「独立空间」卡片管两档验证与 Hello，并把主密钥来源与 Hello 的原始状态显示出来。
+- 顶栏最左边的胶囊按钮就是空间开关（`主空间` / `🔒 独立空间`），悬停文字里写明「切换会关掉这边几个标签」，末尾按当前档位写明「· 要输 PIN」或「· 跟着 Windows 登录」；点它切过去时 chrome 会整体换成紫色调，一眼看得出当前在哪个空间。它写的是「我在哪个空间」，不是「点这里去哪儿」——想找一行「独立空间」的人看不见它，所以菜单 `⋮` 里也挂了一项写动作的入口（在主空间写「🔒 进入独立空间」，在独立空间写「切回主空间」），走的是同一条 `space:switch`，该验的那一步一样不少。目前没有快捷键。设置页「独立空间」卡片管两档验证与 Hello，并把主密钥来源与 Hello 的原始状态显示出来。
 - **冷启动总在主空间**（与 Android 一致）。上次开着的标签按空间分开恢复：主空间那批直接建出来；独立空间那批只记在 `open-tabs.json` 里，由 `tabManager.pendingRestore` 挂着——徽标数得出「独立空间还有 N 个标签」，但**验证进来之前一个页面都不加载**，没验证就不该有网页在跑。`space:switch` 放行才 `takePendingRestore()` 把那些标签建出来；被拒或用户取消，队列原样留着，下次进来照样恢复。期间任何一次 `persistTabs()` 都连同待恢复条目一起写回，不会把这次留下的东西抹掉。
 - **换空间只认 `space:switch`**：`tabs:activate` 碰到不属于当前空间的标签直接 return，既不换空间也不换活动标签——否则「切个标签」就是一条绕锁的后门；`createTab` 也因此只把同空间的标签切到前台，别空间的强制留在后台。右键菜单、快捷键、`window.open`、`GM_openInTab` 开出来的标签都跟着来源标签的空间与无痕属性走（独立空间的脚本不许把页面开回主空间），`GM_openInTab` 传相对地址时按来源页 URL 解析。
 - 独立空间是**持久**的，这点和无痕不同：无痕标签用非持久会话 `jb-incognito`，关掉就没了；独立空间的 Cookie、历史、密码都落盘。两个维度正交——独立空间里也能开无痕标签。
@@ -48,14 +48,14 @@ Android 上 `BiometricPrompt` 一定看得见。PC 这边不行：本机 `CheckA
 强制深色是 CSS 反相，两层：
 
 1. **document-start 早期反相**：`userscripts/gm-preload.js` 同步问主进程要一份配置（`jb:early-dark`），拿到就往 `<html>` 插 `<style id="jb-dark" data-jb-early>`，白底闪烁从源头掐掉。`<html>` 上另留一个 `data-jb-dark-early` 标记——反相样式被撤掉时它会留下，用来分清「判成本来就暗 → 撤」和「根本没注入」。
-2. **智能判定**：`darkmode/injector.js` 在 `dom-ready`（`confident=false`）和 `did-stop-loading`（`confident=true`）各跑一次。站点自己声明了暗色 `color-scheme`、或 5×5 采样到的背景平均亮度 < 0.2，就撤掉反相还它本色。加载途中判不出来（有效采样点 < 6）只许保持现状继续反相，绝不中途露白。
+2. **智能判定**：`darkmode/injector.js` 在 `dom-ready`、`did-stop-loading`、`did-navigate-in-page` 各跑一次。站点自己声明了暗色 `color-scheme`、`html` 画布刷成了深色（body 没再盖一层浅色，抖音这类）、或 5×5 采样到的背景平均亮度 < 0.2，就撤掉反相还它本色。判不出来（视图没排版 / 有效采样点 < 6）时**保持现状**：已经撤掉的不再加回来，也绝不中途露白——否则深色站的 SPA 路由跳一下就会被反成浅色（抖音实测：加载完成时已撤，13 秒时路由一跳又被加回）。
 3. 图片/视频/画布/SVG/iframe 二次反相还原，颜色亮度不变。
 
 ### 与 Android 的差异 3：不给自己写背景色
 
 Android 的 `DARK_CSS` 除滤镜外还带 `html{background:#121212}`、`body{background:#121212}`。桌面 Chromium 上这条会把整页打平：根元素的背景会传播到画布，而 `filter` 连画布一起反，`#121212` 反成 `#EDEDED` 浅底，配上同样被反成 `#EEE` 的黑字——实拍 1,143,472 像素里暗像素 0 个、对比边界 0 条，字完全看不见。
 
-所以 PC 的 `DARK_CSS` 只下滤镜，背景让站点自己的白底去反成黑底。另外补了一条 Android 不需要、PC 必需的护栏：`window.innerWidth/innerHeight < 16`（视图还没排版）时一律判「不是暗」，否则 `elementFromPoint` 全采样不到，`confident=true` 那趟会误判成黑页把反相撤掉。
+所以 PC 的 `DARK_CSS` 只下滤镜，背景让站点自己的白底去反成黑底。另外补了一条 Android 不需要、PC 必需的护栏：`window.innerWidth/innerHeight < 16`（视图还没排版）时一律判「量不准」并保持现状，否则 `elementFromPoint` 全采样不到，会被误判成「黑页」把反相撤掉。
 
 ## 三、「启用 JavaScript」开关
 
@@ -125,12 +125,12 @@ Android 的 WebView 有现成的 `WebSettings.javaScriptEnabled`；Chromium 桌�
 
 | 试的路 | 读数 |
 |---|---|
-| `advapi32!LogonUser('ted', 空密码)` | win32 **1326**（用户名或密码不正确） |
+| `advapi32!LogonUser('<用户名>', 空密码)` | win32 **1326**（用户名或密码不正确） |
 | `LogonUser` 填任意密码 | 同样 1326 —— **分不清「空密码」和「密码错」**，验不了 |
-| `Get-LocalUser ted` | `PasswordRequired=False`；`DevicePasswordLessBuildVersion=2` |
+| `Get-LocalUser <用户名>` | `PasswordRequired=False`；`DevicePasswordLessBuildVersion=2` |
 | `UserConsentVerifier`（Hello） | `Available`，但 `RequestVerificationAsync` 发出去 60s 不返回、屏幕不出窗口（见差异 2） |
 
-这台机器压根没有可供第三方校验的 Windows 口令。应用真能拿到的、只在「这个账户登录着」时打得开的秘密，是 **DPAPI 的 CurrentUser 主密钥**。于是「用 win 的用户密码」这句话落成了：钥匙跟着登录走，进独立空间不再要第二个口令。
+这台机器压根没有可供第三方校验的 Windows 口令。应用真能拿到的、只在「这个账户登录着」时打得开的秘密，是 **DPAPI 的 CurrentUser 主密钥**。
 
 四步落地：
 
@@ -145,32 +145,32 @@ Android 的 WebView 有现成的 `WebSettings.javaScriptEnabled`；Chromium 桌�
 |---|---|
 | 全新目录第一次取钥匙 | `source=dpapi-new`，目录里只有 `secret.dpapi`（284 B 包裹串），**没有** `secret.key` |
 | 包裹串里搜密钥 | 裸密钥的 base64 搜不到；用 `CryptUnprotectData` 能解回那 32 字节 |
-| 换一个 Node 进程再取 | `source=dpapi`，钥匙 sha256 前缀 `56cad770bb062921` 两轮相同（= 重启后还解得开自己的库） |
+| 换一个 Node 进程再取 | `source=dpapi`，钥匙 sha256 前缀两轮相同（= 重启后还解得开自己的库） |
 | 老明文 `secret.key` 迁移 | `source=migrated`，钥匙字节与明文一致；迁移后目录 `[secret.dpapi, secret.key.plain-old]`；第二次读走 `dpapi` |
 | 跨进程写读私密 JSON | 磁盘上是 `{"jbx":"1", iv…, tag…, data…}`，搜不到那条 URL；换进程解出来一字不差 |
 | 动包裹串一个字节 | `CryptUnprotectData win32=13`（应用熵/密文校验真的在门后） |
 | 同一份数据包裹两次 | 两个 blob 不一样（DPAPI 自带随机盐） |
 
-**本机量不到的一条，写在这里不含糊**：「换 Windows 账户就解不开」需要第二个账户真登一次才能取证，这台机器上没有，所以它靠的是 DPAPI 的语义保证（CurrentUser + 应用熵两道门），代码这边只负责如实报「主密钥取不到」并拒写。
+**本机量不到的一条，写在这里不含糊**：「换 Windows 账户就解不开」需要第二个账户真登一次才能取证，手头没有第二台可用于取证的机器，所以它靠的是 DPAPI 的语义保证（CurrentUser + 应用熵两道门），代码这边只负责如实报「主密钥取不到」并拒写。
 
-另一条已知的现实：`%APPDATA%\JustBrowse` 的 ACL 里目前有 `CodexSandboxUsers` 的读权限（本机量到的），也就是说**任何本机进程都能读到这些文件** —— 密文落盘正是为这种情况准备的，读到的是解不开的信封。
+另一条已知的现实：`%APPDATA%\JustBrowse` 的 ACL 里目前有沙箱用户组的读权限（本机量到的），也就是说**任何本机进程都能读到这些文件** —— 密文落盘正是为这种情况准备的，读到的是解不开的信封。
 
 兜底：DPAPI 真用不了（非 Windows、组策略禁用）时退回原来的明文 `secret.key`，功能不因此失效，但设置页卡片会把来源写出来（`来源：plaintext-fallback`），不假装还在加密。
 
 ### 装机后拿真 profile 复跑一遍（2026-10-25 23:21）
 
-不是沙箱，是真 `%APPDATA%\JustBrowse`：启动 `C:\workshop\w-justbrowse-0.2.0\JustBrowse.exe --remote-debugging-port=9345`，CDP 驱动，然后 `window.close()` 让 `before-quit → flushAll` 正常收尾（`app.exit()` 会跳过这一步，落盘就还是明文）。
+不是沙箱，是真 `%APPDATA%\JustBrowse`：启动 `<安装目录>\JustBrowse.exe --remote-debugging-port=9345`，CDP 驱动，然后 `window.close()` 让 `before-quit → flushAll` 正常收尾（`app.exit()` 会跳过这一步，落盘就还是明文）。
 
 | 断言 | 数字 |
 |---|---|
-| 迁移前 | `bookmarks-private.json` 11786 B 明文 33 条、`history-private.json` 150975 B 明文 494 条、只有 `secret.key` 32 B |
+| 迁移前 | 私密库两份明文（条数略）、只有 `secret.key` 32 B |
 | 钥匙来源 | 第一次读 `source=migrated`（就地包裹），第二次读 `source=dpapi`，`usable: true`，32 字节 |
 | 零凭证进独立空间 | `space:switch {target:'PRIVATE'}` 回来 `{space:'PRIVATE', mode:'FOLLOW_LOGIN'}` —— 没输任何东西 |
-| 界面读数 | 书签 33 · 历史 494 · 密码 0（书签的 `folder` 仍以「书签栏」开头，导入时补的两层前缀没丢） |
-| 关窗后落盘 | `bookmarks-private.json` 15807 B、`history-private.json` 201391 B，两个文件全文搜 `https://` 命中 0，`{"jbx":"1"…}` 信封在位 |
-| 解回来一字没少 | 同一把登录钥匙解开：33 / 494，头两条 URL 与迁移前逐字一致 |
+| 界面读数 | 书签与历史条数对得上，密码 0（书签的 `folder` 仍以「书签栏」开头，导入时补的两层前缀没丢） |
+| 关窗后落盘 | 两份文件均变成 `{"jbx":"1"…}` 密文信封，全文搜 `https://` 命中 0 |
+| 解回来一字没少 | 同一把登录钥匙解开：条数一致，抽样 URL 与迁移前逐字一致 |
 | 主空间没被顺手加密（control） | `bookmarks.json` 里没有 `"jbx"`，还是明文 —— 同步协议要直读它 |
-| 目录里剩什么 | `secret.dpapi` 380 B + `secret.key.plain-old` 32 B（明文旧钥匙按「先隔离」的规矩留着，确认没问题后自己删） |
+| 目录里剩什么 | `secret.dpapi` + `secret.key.plain-old`（明文旧钥匙按「先隔离」的规矩留着，确认没问题后自己删） |
 
 ## 六、实测（2026-10-25 复跑）
 
@@ -222,4 +222,4 @@ Android 的 WebView 有现成的 `WebSettings.javaScriptEnabled`；Chromium 桌�
   easylist.txt
 ```
 
-`open-tabs.json` 里两个空间的标签混存（每条带自己的 `space`），没验证过的独立空间条目也在里面——那是待恢复队列的落盘位置，读进来时只建当前空间的标签，`persistTabs()` 每次写回都把两批一起带上，所以恢复清单不会因为一次写入而掉条目。
+`open-tabs.json` 只留「当前正在用的那个空间」的标签（每条带自己的 `space`）。冷启动时上次停在独立空间的那批会作为待恢复队列留在文件里：读进来时只建当前空间的标签，`persistTabs()` 写回时把待恢复条目一起带上，所以它们不会因为一次写入而掉。切空间会把离开那一边的标签整批销毁，于是文件随即只剩当前空间这一批——这也意味着两边的页面不会同时存在。

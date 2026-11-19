@@ -5,9 +5,9 @@
  * 两层：
  * 1. 早期反相：gm-preload 在 document-start 拿这里下发的 DARK_CSS 直接插 <style id="jb-dark">，
  *    把「新导航早段的白底闪烁」从源头掐掉；主进程在 dom-ready 再兜一次。
- * 2. 智能判定 smartScript()：站点自带 dark color-scheme、或采样到的背景本来就暗 → 撤掉反相，
- *    还它本来的颜色。加载途中（confident=false）「采样点太少」属于判不出来，保持现状继续反相，
- *    绝不把黑页反成白页、也绝不中途露白。
+ * 2. 智能判定 smartScript()：站点自带 dark color-scheme、html 画布本来就是深色、
+ *    或采样到的背景本来就暗 → 撤掉反相，还它本来的颜色。判不出来（视图没排版 / 整屏都是图片）
+ *    时保持现状：已撤的不再加回、也不中途露白 —— 否则深色站的 SPA 路由一跳就会被反成浅色（抖音实测）。
  *
  * 媒体元素（img/video/canvas/svg/iframe…）二次反相还原，颜色亮度不变。
  * prefers-color-scheme 由 nativeTheme.themeSource 全局下发，这里不再仿真。
@@ -30,12 +30,16 @@ const DARK_CSS = [
 ].join('');
 
 /** 只在主框架生效：iframe 文档若也被反相，父文档对 iframe 元素的二次反相会把它还原成白块 */
-function jbSmart(confident) {
+function jbSmart() {
   var root = document.documentElement;
   if (!root) return 'no-root';
   var s = document.getElementById('jb-dark');
   if (cssHasDark()) { if (s) s.remove(); return 'site-dark'; }
-  if (pageIsAlreadyDark(confident)) { if (s) s.remove(); return 'page-dark'; }
+  var dark = pageIsAlreadyDark();
+  // null = 量不准（视图没排版 / 整屏都是图片，看不出底色）。这时保持现状：
+  // 站点本来就深色时，不能被下一跳 SPA 路由又反成浅色；站点浅色时也不能半路露白
+  if (dark === true) { if (s) s.remove(); return 'page-dark'; }
+  if (dark === null) return s ? 'keep-dark' : 'keep-light';
   if (!s) {
     var st = document.createElement('style');
     st.id = 'jb-dark';
@@ -52,13 +56,27 @@ function jbSmart(confident) {
     } catch (e) { return false; }
   }
 
-  /** 有效采样点 < 6 视为主体是图片/透明背景（黑视频站、播放器、图库），按「本来就暗」处理 */
-  function pageIsAlreadyDark(isConfident) {
+  /**
+   * 站点自己把画布刷成了深色（html 背景不透明且暗，body 没再盖一层浅色）：
+   * 这是「站点本来就有深色主题」最硬的信号 —— 抖音的 html 就是 #16181F。
+   * 单看它不必等排版和采样；body 是浅色时不算，免得把「黑底白卡片」的浅色站认错。
+   */
+  function canvasIsDark() {
+    try {
+      var rb = parseRgb(getComputedStyle(root).backgroundColor);
+      if (!rb || luminance(rb[0], rb[1], rb[2]) >= 0.2) return false;
+      var bb = document.body ? parseRgb(getComputedStyle(document.body).backgroundColor) : null;
+      return !bb || luminance(bb[0], bb[1], bb[2]) < 0.2;
+    } catch (e) { return false; }
+  }
+
+  /** 返回 true=本来就深、false=浅色、null=量不准（保持现状） */
+  function pageIsAlreadyDark() {
     try {
       var w = window.innerWidth, h = window.innerHeight;
-      // 还没排版（视图未挂载/尺寸为 0）时 elementFromPoint 全是 null，
-      // 这属于「量不到」而不是「量出来是黑」——绝不据此撤掉反相，否则白底会中途露出来
-      if (w < 16 || h < 16) return false;
+      // 还没排版（视图未挂载/尺寸为 0）时 elementFromPoint 全是 null，这属于「量不到」
+      if (w < 16 || h < 16) return null;
+      if (canvasIsDark()) return true;
       var pts = [0.08, 0.25, 0.5, 0.75, 0.92];
       var sum = 0, cnt = 0;
       for (var yi = 0; yi < pts.length; yi++) {
@@ -76,9 +94,10 @@ function jbSmart(confident) {
           cnt++;
         }
       }
-      if (cnt < 6) return isConfident;
+      // 有效采样点太少 = 整屏都是图片/播放器/透明层，判断不了，绝不据此改现状
+      if (cnt < 6) return null;
       return (sum / cnt) < 0.2;
-    } catch (e) { return isConfident; }
+    } catch (e) { return null; }
   }
 
   function parseRgb(c) {
@@ -100,9 +119,9 @@ function jbSmart(confident) {
 }
 
 /** 反相样式就位需要 CSS 文本：随判定脚本一起递进去，避免页面里留两份常量 */
-function smartScript(confident) {
+function smartScript() {
   return `(function(){try{window.__jbDarkCss=${JSON.stringify(DARK_CSS)};`
-    + `return (${jbSmart.toString()})(${confident ? 'true' : 'false'});}catch(e){return 'err:' + e;}})();`;
+    + `return (${jbSmart.toString()})();}catch(e){return 'err:' + e;}})();`;
 }
 
 const REMOVE_SCRIPT = `(function(){try{var s=document.getElementById(${JSON.stringify(STYLE_ID)});if(s)s.remove();}catch(e){}})();`;
@@ -143,7 +162,7 @@ class DarkMode {
     return { dark: this.active, topFrame: topFrame !== false, styleId: STYLE_ID, css: this.active ? DARK_CSS : '' };
   }
 
-  evaluate(wc, confident) {
+  evaluate(wc) {
     if (!wc || wc.isDestroyed()) return;
     if (!/^https?:/i.test(wc.getURL() || '')) return;
     if (!this.active) return this.remove(wc);
@@ -151,7 +170,7 @@ class DarkMode {
     // 反相样式此时已经由 preload 在 document-start 插进 <html>（早期注入不吃页面脚本），维持现状即可；
     // 若那次导航时强制深色是关着的，样式本来就不在，而 Chrome 130 的 CDP 没有「插节点且不跑脚本」的命令
     // （DOM.insertAdjacentHTML 实测 -32601 wasn't found），只能等下一次加载由 preload 补上。
-    wc.executeJavaScript(smartScript(confident)).catch(() => {});
+    wc.executeJavaScript(smartScript()).catch(() => {});
   }
 
   remove(wc) {

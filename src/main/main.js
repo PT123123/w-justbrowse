@@ -133,7 +133,7 @@ function createWindow() {
       shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
     });
     // 深浅切换（含跟随系统时 OS 变了）→ 已打开的网页重新判定一次要不要反相
-    for (const t of tabManager?.tabs || []) if (t.view) dark.evaluate(t.view.webContents, true);
+    for (const t of tabManager?.tabs || []) if (t.view) dark.evaluate(t.view.webContents);
   });
 }
 

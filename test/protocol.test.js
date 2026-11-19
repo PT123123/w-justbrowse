@@ -782,10 +782,10 @@ console.log('\n[4] 同步 HTTP 端点全链路（v2 信封，自动信任）');
 
   check('密码 CSV：带引号逗号、中文表头、空密码跳过', () => {
     const r = browserdata.parsePasswordsCsv('name,url,username,password\r\n'
-      + '"GitHub","https://github.com/login","ted","s3cret, with comma"\r\n'
+      + '"GitHub","https://github.com/login","alice","s3cret, with comma"\r\n'
       + '"空密码","https://e.com","ued",""\r\n');
     assert.strictEqual(r.items.length, 1);
-    assert.deepStrictEqual(r.items[0], { origin: 'github.com', title: 'GitHub', username: 'ted', password: 's3cret, with comma' });
+    assert.deepStrictEqual(r.items[0], { origin: 'github.com', title: 'GitHub', username: 'alice', password: 's3cret, with comma' });
     const zh = browserdata.parsePasswordsCsv('站点名称,网址,用户名,密码\n"某站","https://z.example/","u1","p1"\n');
     assert.strictEqual(zh.items.length, 1);
     assert.strictEqual(zh.items[0].origin, 'z.example');
@@ -833,8 +833,8 @@ console.log('\n[4] 同步 HTTP 端点全链路（v2 信封，自动信任）');
   check('密码入库：按 (站点,用户名) 去重，站点丢掉协议头', () => {
     const st = tmpStore();
     const a = st.importPasswords([
-      { origin: 'https://github.com/login', username: 'ted', password: 'p1' },
-      { origin: 'github.com', username: 'ted', password: 'p1' },
+      { origin: 'https://github.com/login', username: 'alice', password: 'p1' },
+      { origin: 'github.com', username: 'alice', password: 'p1' },
       { origin: 'e.com', username: '', password: '' },
     ]);
     assert.deepStrictEqual(a, { added: 1, skipped: 2 });

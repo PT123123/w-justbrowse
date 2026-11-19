@@ -51,7 +51,6 @@ const state = {
   fullscreen: false,
   dropdownOpen: false,
   findOpen: false,
-  zoom: 1,
 };
 
 let activePage = 'home'; // 当前内部页（供数据刷新判断）
@@ -76,15 +75,11 @@ function applySpace() {
   pill.textContent = isPrivateSpace() ? '🔒 独立空间' : '主空间';
   const other = isPrivateSpace() ? 'MAIN' : 'PRIVATE';
   const needAuth = !isPrivateSpace() && needsSpaceAuth();
+  // 空间二选一：切走时这一边整批销毁，所以这里写的是「会关掉几个」而不是「那边还剩几个」
   pill.title = isPrivateSpace()
-    ? `切回主空间（独立空间还有 ${state.tabCountBySpace.PRIVATE || 0} 个标签）`
-    : `切到独立空间（主空间还有 ${state.tabCountBySpace.MAIN || 0} 个标签）${needAuth ? ' · 需要验证' : ''}`;
+    ? `切回主空间（会关掉独立空间这边的 ${state.tabs.length} 个标签）`
+    : `切到独立空间（会关掉主空间这边的 ${state.tabs.length} 个标签）${needAuth ? ' · 需要验证' : ''}`;
   pill.dataset.other = other;
-  // 菜单里那一项跟着当前空间改字：顶栏胶囊写的是「我在哪儿」，菜单写的是「点了去哪儿」
-  $('#menu-space-label').textContent = isPrivateSpace() ? '切回主空间' : '🔒 进入独立空间';
-  $('#menu-space-hint').textContent = isPrivateSpace()
-    ? `${state.tabCountBySpace.MAIN || 0} 个标签在主空间`
-    : needAuth ? '要输 PIN' : '跟着 Windows 登录';
 }
 
 /** 进独立空间要不要问口令：只有 PIN 档要问；「跟随 Windows 登录」档的闸门在 DPAPI 钥匙那边 */
@@ -251,7 +246,13 @@ function renderTabstrip() {
     }
     tab.appendChild(el('span', 't-title', esc(t.title || t.url)));
     if (t.incognito) tab.appendChild(el('span', 't-badge', '无痕'));
-    if (t.muted) tab.appendChild(el('span', 't-badge', '🔇'));
+    // 出声/静音时给一个能点的喇叭：浏览器的网页静音入口就在标签上，别只留个看不懂的 🔇
+    if (t.audible || t.muted) {
+      const snd = el('button', 't-audio', t.muted ? '🔇' : '🔊');
+      snd.title = t.muted ? '取消静音' : '静音此标签页';
+      snd.onclick = (e) => { e.stopPropagation(); jbi.invoke('tabs:action', { cmd: 'mute', id: t.id }); };
+      tab.appendChild(snd);
+    }
     const close = el('button', 't-close', '✕');
     close.title = '关闭标签页';
     close.onclick = (e) => { e.stopPropagation(); jbi.invoke('tabs:action', { cmd: 'close', id: t.id }); };
@@ -452,24 +453,28 @@ async function toggleBookmark() {
 
 /** ===== 菜单 ===== */
 
-const menuPanel = $('#menu-panel');
-$('#btn-menu').onclick = () => {
-  menuPanel.hidden = !menuPanel.hidden;
-  if (!menuPanel.hidden) refreshZoomLabel();
-  reportLayout();
+/**
+ * 网页标签是 WebContentsView（原生子视图），画在 chrome 渲染层之上：DOM 菜单只要伸进内容区
+ * 就会被整张网页盖住，表现为「点 ⋮ 弹不出来」。所以菜单交给主进程弹原生菜单，
+ * 菜单项再把命令发回来，走下面这张表（空间验证、内部页跳转的逻辑都留在渲染层）。
+ */
+$('#btn-menu').onclick = async () => {
+  let zoomPercent = 100;
+  try { zoomPercent = Math.round((await jbi.invoke('tabs:action', { cmd: 'zoomGet' })) * 100); } catch (_) { /* 无活动标签时按 100% 显示 */ }
+  const r = $('#btn-menu').getBoundingClientRect();
+  await jbi.invoke('menu:popup', {
+    x: Math.max(8, Math.round(r.right - 280)),
+    y: Math.round(r.bottom + 4),
+    // 菜单写「点了去哪儿」：顶栏胶囊写的是「我在哪儿」
+    menuLabel: isPrivateSpace() ? '切回主空间' : '🔒 进入独立空间',
+    menuHint: isPrivateSpace()
+      ? `会关掉这边的 ${state.tabs.length} 个标签`
+      : needsSpaceAuth() ? '要输 PIN' : '跟着 Windows 登录',
+    zoomPercent,
+  });
 };
-document.addEventListener('click', (e) => {
-  if (!menuPanel.hidden && !menuPanel.contains(e.target) && e.target !== $('#btn-menu')) {
-    menuPanel.hidden = true;
-    reportLayout();
-  }
-});
 
-menuPanel.addEventListener('click', async (e) => {
-  const item = e.target.closest('.menu-item');
-  if (!item) return;
-  menuPanel.hidden = true;
-  reportLayout();
+jbi.on('chrome:menu', (cmd) => {
   const map = {
     newtab: () => jbi.invoke('tabs:action', { cmd: 'new' }),
     incognito: () => jbi.invoke('tabs:action', { cmd: 'newIncognito' }),
@@ -482,19 +487,14 @@ menuPanel.addEventListener('click', async (e) => {
     scripts: () => openInternal('scripts'),
     sync: () => openInternal('sync'),
     settings: () => openInternal('settings'),
+    zoomIn: () => jbi.invoke('tabs:action', { cmd: 'zoomIn' }),
+    zoomOut: () => jbi.invoke('tabs:action', { cmd: 'zoomOut' }),
+    zoomReset: () => jbi.invoke('tabs:action', { cmd: 'zoomReset' }),
     about: () => openInternal('about'),
     quit: () => window.close(),
   };
-  await map[item.dataset.cmd]?.();
+  map[cmd]?.();
 });
-
-async function refreshZoomLabel() {
-  state.zoom = await jbi.invoke('tabs:action', { cmd: 'zoomGet' });
-  $('#zoom-level').textContent = Math.round(state.zoom * 100) + '%';
-}
-$('#zoom-in').onclick = async () => { await jbi.invoke('tabs:action', { cmd: 'zoomIn' }); refreshZoomLabel(); };
-$('#zoom-out').onclick = async () => { await jbi.invoke('tabs:action', { cmd: 'zoomOut' }); refreshZoomLabel(); };
-$('#zoom-reset').onclick = async () => { await jbi.invoke('tabs:action', { cmd: 'zoomReset' }); refreshZoomLabel(); };
 
 /** ===== 查找条 ===== */
 
@@ -1744,33 +1744,103 @@ jbi.on('chrome:fullscreen', (isFull) => {
 jbi.on('chrome:command', (cmd) => {
   if (cmd === 'find') openFind();
   if (cmd === 'bookmark') toggleBookmark();
+  if (cmd === 'focus-address') { addrInput.focus(); addrInput.select(); }
+  if (cmd === 'history') openInternal('history');
+  if (cmd === 'downloads') openInternal('downloads');
+  if (cmd === 'bookmarks') openInternal('bookmarks');
   if (cmd === 'devtools-blocked') toast('这个标签占着调试器（设置里关了「启用 JavaScript」），要用开发者工具先把 JavaScript 打开');
   if (cmd === 'page-unresponsive') toast('这个页面长时间没响应：可以点刷新，或等它自己缓过来');
   if (cmd === 'main-error') toast('主进程处理出错（详情已写日志，关于页可打开）', true);
 });
 
+/** 在渲染层这一侧换标签（焦点在 chrome 时用；网页里的同类按键由主进程拦） */
+function cycleTabs(delta) {
+  const tabs = state.tabs;
+  if (tabs.length < 2) return;
+  const idx = tabs.findIndex((t) => t.id === state.activeId);
+  const next = tabs[(idx + delta + tabs.length) % tabs.length];
+  if (next) jbi.invoke('tabs:action', { cmd: 'activate', id: next.id });
+}
+/** Ctrl+1..8 定位第 n 个标签，Ctrl+9 去最后一个（和 Chrome 一致） */
+function jumpToTab(n) {
+  const tab = n === 9 ? state.tabs[state.tabs.length - 1] : state.tabs[n - 1];
+  if (tab) jbi.invoke('tabs:action', { cmd: 'activate', id: tab.id });
+}
+
 document.addEventListener('keydown', (e) => {
   const ctrl = e.ctrlKey || e.metaKey;
-  if (ctrl && e.key.toLowerCase() === 'l') {
+  const key = e.key.toLowerCase();
+  const shift = e.shiftKey;
+  if (!ctrl) {
+    if (key === 'f5') { e.preventDefault(); jbi.invoke('tabs:action', { cmd: 'reload' }); }
+    return;
+  }
+  // 带 shift 的组合必须先判：Ctrl+Shift+T 不能被 Ctrl+T 那条吞掉
+  if (!shift && key === 'l') {
     e.preventDefault();
     addrInput.focus();
-  } else if (ctrl && e.key.toLowerCase() === 'f') {
+    addrInput.select();
+  } else if (!shift && key === 'f') {
     e.preventDefault();
     openFind();
-  } else if (ctrl && e.key.toLowerCase() === 'd') {
+  } else if (!shift && key === 'd') {
     e.preventDefault();
     toggleBookmark();
-  } else if (ctrl && e.key.toLowerCase() === 't') {
+  } else if (!shift && key === 't') {
     e.preventDefault();
     jbi.invoke('tabs:action', { cmd: 'new' });
-  } else if (ctrl && e.shiftKey && e.key.toLowerCase() === 't') {
+  } else if (shift && key === 't') {
     e.preventDefault();
     jbi.invoke('tabs:action', { cmd: 'newIncognito' });
-  } else if (ctrl && e.key.toLowerCase() === 'w') {
+  } else if (!shift && key === 'w') {
     e.preventDefault();
     jbi.invoke('tabs:action', { cmd: 'close' });
+  } else if (!shift && key === 'r') {
+    e.preventDefault();
+    jbi.invoke('tabs:action', { cmd: 'reload' });
+  } else if (!shift && key === 'h') {
+    e.preventDefault();
+    openInternal('history');
+  } else if (!shift && key === 'j') {
+    e.preventDefault();
+    openInternal('downloads');
+  } else if (shift && key === 'o') {
+    e.preventDefault();
+    openInternal('bookmarks');
+  } else if (key === '=' || key === '+') {
+    e.preventDefault();
+    jbi.invoke('tabs:action', { cmd: 'zoomIn' });
+  } else if (key === '-' || key === '_') {
+    e.preventDefault();
+    jbi.invoke('tabs:action', { cmd: 'zoomOut' });
+  } else if (key === '0') {
+    e.preventDefault();
+    jbi.invoke('tabs:action', { cmd: 'zoomReset' });
+  } else if (!shift && key === 'tab') {
+    e.preventDefault();
+    cycleTabs(1);
+  } else if (shift && key === 'tab') {
+    e.preventDefault();
+    cycleTabs(-1);
+  } else if (key === 'pagedown' || key === 'pageup') {
+    e.preventDefault();
+    cycleTabs(key === 'pagedown' ? 1 : -1);
+  } else if (!shift && /^[1-9]$/.test(key)) {
+    e.preventDefault();
+    jumpToTab(Number(key));
   }
 });
+
+/** Ctrl+滚轮缩放：网页里的滚轮由主进程的 zoom-changed 接，这里只管焦点在顶栏时 */
+let lastWheelZoom = 0;
+window.addEventListener('wheel', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || !e.deltaY) return;
+  e.preventDefault();
+  const now = Date.now();
+  if (now - lastWheelZoom < 80) return;
+  lastWheelZoom = now;
+  jbi.invoke('tabs:action', { cmd: e.deltaY < 0 ? 'zoomIn' : 'zoomOut' });
+}, { passive: false });
 
 // 窗口控制
 $('#wc-min').onclick = () => jbi.invoke('win:minimize', {});

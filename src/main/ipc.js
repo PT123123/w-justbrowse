@@ -6,7 +6,7 @@
  */
 
 const path = require('path');
-const { ipcMain, dialog, clipboard, nativeTheme, shell } = require('electron');
+const { ipcMain, dialog, clipboard, nativeTheme, shell, Menu } = require('electron');
 const { parseMetadata } = require('./userscripts/engine');
 const browserdata = require('./importers/browserdata');
 const { SPACE_LABELS, SPACE_PRIVATE, normalizeSpace } = require('./store');
@@ -50,6 +50,50 @@ function registerIpc(ctx) {
   });
 
   ipcMain.handle('chrome:layout', (_, { height }) => tabManager.setChromeHeight(Math.round(height)));
+
+  /**
+   * 顶栏 ⋮ 菜单：必须走原生菜单。
+   * 网页标签是 WebContentsView（原生子视图），永远画在 chrome 渲染层之上；DOM 面板只要伸进内容区
+   * 就会被整张网页盖住，只剩顶边几个像素 —— 现象就是「点了 ⋮ 什么都不出来」。
+   * 菜单项不在这里执行业务，只把命令发回渲染层，复用渲染层已有的空间验证 / 内部页跳转逻辑。
+   */
+  ipcMain.handle('menu:popup', (_, { menuLabel, menuHint, zoomPercent, x, y } = {}) => {
+    if (!win || win.isDestroyed()) return null;
+    const send = (cmd) => push('chrome:menu', cmd);
+    const spaceLabel = menuHint ? `${menuLabel}（${menuHint}）` : menuLabel;
+    const template = [
+      { label: '新建标签页', accelerator: 'CmdOrCtrl+T', click: () => send('newtab') },
+      { label: '新建无痕标签页', accelerator: 'CmdOrCtrl+Shift+T', click: () => send('incognito') },
+      { label: spaceLabel || '🔒 进入独立空间', click: () => send('space') },
+      { type: 'separator' },
+      { label: '书签', click: () => send('bookmarks') },
+      { label: '历史记录', click: () => send('history') },
+      { label: '下载内容', click: () => send('downloads') },
+      { label: '密码管理', click: () => send('passwords') },
+      { label: '从其他浏览器导入', click: () => send('import') },
+      { label: '脚本管理', click: () => send('scripts') },
+      { label: '局域网同步', click: () => send('sync') },
+      { label: '设置', click: () => send('settings') },
+      { type: 'separator' },
+      {
+        label: '缩放',
+        submenu: [
+          { label: `放大（当前 ${Number.isFinite(zoomPercent) ? zoomPercent : 100}%）`, click: () => send('zoomIn') },
+          { label: '缩小', click: () => send('zoomOut') },
+          { label: '重置为 100%', click: () => send('zoomReset') },
+        ],
+      },
+      { type: 'separator' },
+      { label: '关于 JustBrowse', click: () => send('about') },
+      { label: '退出', accelerator: 'Alt+F4', click: () => send('quit') },
+    ];
+    // 定在 ⋮ 按钮下方弹，别跟着系统鼠标当前位置跑
+    const at = { window: win };
+    if (Number.isFinite(x) && Number.isFinite(y)) { at.x = Math.round(x); at.y = Math.round(y); }
+    console.log(`[menu] 弹原生菜单 at=${at.x ?? 'cursor'},${at.y ?? 'cursor'}`);
+    Menu.buildFromTemplate(template).popup({ ...at, callback: () => console.log('[menu] 原生菜单已关闭') });
+    return null;
+  });
 
   ipcMain.handle('win:minimize', () => { win.minimize(); return null; });
   ipcMain.handle('win:maximize', () => {
@@ -312,7 +356,7 @@ function registerIpc(ctx) {
     }
     if (key === 'forceDarkPages' || key === 'themeMode') {
       // 网页侧深色重算（关就撤样式，开就重新判定）
-      for (const t of tabManager.tabs) if (t.view) dark.evaluate(t.view.webContents, true);
+      for (const t of tabManager.tabs) if (t.view) dark.evaluate(t.view.webContents);
     }
     push('theme:changed', {
       mode: store.settings.data.themeMode,
@@ -357,7 +401,9 @@ function registerIpc(ctx) {
     return sniffView();
   });
   ipcMain.handle('sniff:action', (_, { cmd, url, tabId } = {}) => {
-    const tab = tabManager.tabs.find((t) => t.id === tabId) || active();
+    // 渲染层给了 tabId 就只认那一条：切空间会把另一边的标签整批销毁，此时手里的 id 已过期，
+    // 不能悄悄退回「当前活动标签」去办 —— 那等于拿另一条标签的身份放行
+    const tab = tabId == null ? active() : (tabManager.tabs.find((t) => t.id === tabId) || null);
     const target = String(url || '');
     // 清单是按标签存的，渲染层手里的 tabId 可能已经过期（用户在这期间切了空间）：
     // 跨空间的一律不办，否则等于绕着识别锁给独立空间的标签派生新标签

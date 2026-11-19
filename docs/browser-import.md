@@ -26,7 +26,7 @@
 - 历史：同 URL 合并——`visitCount` **取两边较大值**，`visitedAt` 取较晚的那条，标题只在时间被更新时才换。
   **导入不重新盖章**：来源没时间戳的条目直接丢掉，不会冒充「刚刚访问过」。
   取较大值而不是相加，是为了让「同一份来源再导一次」幂等 —— 这跟同步协议里历史合并按 `max(visitCount)` 是同一条规矩。
-  本机真出过事：10-20 已经把 Brave 历史导进独立空间一次，10-25 再导一遍时相加把 486 条的访问总数从 762 抬到 1476，
+  本机真出过事：Brave 历史已经导进独立空间一次，后来又导一遍时相加，把访问总数抬了近一倍，
   事后按 `max(原样, 来源)` 逐条改回（`import-backup-*` 里留着改前的两份文件）。本机自己真访问一次仍然走 `recordVisit`，那是 `+1`。
 - 密码：按 (站点, 用户名) 去重，站点去掉协议头（`https://github.com/login` → `github.com`）。
 
@@ -39,12 +39,12 @@ Windows 上的 Chromium 系把口令值加密后落盘，`Local State` 里的 `o
 |---|---|
 | `encrypted_key` 去掉 `DPAPI` 头后 | 156 B 包裹串 |
 | `CryptUnprotectData`（CurrentUser）解出来 | **32 字节**，即 AES-256 密钥 |
-| Brave `Login Data` 的 `logins` 行数 | 4 条 |
+| Brave `Login Data` 的 `logins` 行数 | 抽样若干条 |
 | 每条 `password_value` 的前 3 字节 | **全是 `v20`** |
-| 用那把 32 字节 AES key 做 AES-256-GCM 解密 | 4 条**全部失败**：`Unsupported state or unable to authenticate data`（GCM tag 对不上） |
+| 用那把 32 字节 AES key 做 AES-256-GCM 解密 | 抽样全部失败：`Unsupported state or unable to authenticate data`（GCM tag 对不上） |
 
 `v20` 就是应用绑定加密（app-bound）：密钥不是那把 DPAPI 钥匙能给的，解它要走浏览器进程自己的专属通道，
-第三方进程拿不到。Edge 那边同样：347 条里 334 条是 `v20`。**硬绕这一层属于绕锁，不是导入功能该做的事**，
+第三方进程拿不到。Edge 那边抽查同样几乎全是 `v20`。**硬绕这一层属于绕锁，不是导入功能该做的事**，
 所以界面上只报「N 条都是应用绑定加密，这里读不出来 —— 在原浏览器导出 CSV，再回来用文件导入」，
 CSV 那条路是通的（表头认 `name/url/username/password`，也认中文版导出的 `站点名称/网址/用户名/密码`）。
 
@@ -63,7 +63,7 @@ Electron 33 里的 Node 没有 `node:sqlite`，加个原生依赖又要在本机
   丢掉 `primary|unique|foreign|check|constraint` 开头的表级约束。
 
 离线门自己造了个最小合法库（page1 叶子 + 每表一个叶子页，varint / serial type 都手写编码），
-所以「读得出」这条有 control；跨多页的真实大库由真环境取证覆盖（Edge 15093 行历史、多页 + 内部页）。
+所以「读得出」这条有 control；跨多页的真实大库由真环境取证覆盖（上万行历史、多页 + 内部页）。
 
 ## 五、实测（2026-10-25 真环境）
 
@@ -74,18 +74,18 @@ Electron 33 里的 Node 没有 `node:sqlite`，加个原生依赖又要在本机
 |---|---|
 | 入口 | 顶栏胶囊 `主空间` 在位；菜单 13 项里含 `space` 与 `import`（[control] 顺带证明驱动的是本轮新构建） |
 | 菜单措辞 | `🔒 进入独立空间`；进空间后同一项改口为 `切回主空间` |
-| 本机扫到的档案 | 2 个：`Brave · Default`、`Edge · Default` |
-| Brave · Default | 书签 31 条 · 2 个文件夹；历史 454 条；密码 4 条（全 v20，界面上写明读不出来） |
-| 点「导入到主空间」 | 浮条 `已导入主空间 · 书签 +31（跳过 0），历史 +454（并入 0）`；沙箱 `bookmarks.json` 31 条、`history.json` 454 条 |
-| 时间戳没被盖 | 沙箱历史最新一条 `2026-10-25T13:05:41Z`、最旧 `2026-08-01T10:13:59Z` —— 没有一条落在本轮跑探针的那一分钟里 |
-| 文件夹保住了 | 31 条的 `folder` 都以 `书签栏` 开头（本机 Brave 那 2 个文件夹是空的，两层嵌套由离线门覆盖） |
+| 本机扫到的档案 | Brave / Edge 各 1 个默认档案 |
+| Brave · Default | 书签、历史、密码都能读到（密码全是 v20，界面上写明读不出来） |
+| 点「导入到主空间」 | 浮条报出的条数与沙箱落盘一致 |
+| 时间戳没被盖 | 历史时间戳来自来源，没有一条落在本轮跑探针的那一分钟里 |
+| 文件夹保住了 | 导入的书签 `folder` 都以 `书签栏` 开头（来源那 2 个文件夹是空的，两层嵌套由离线门覆盖） |
 | 换到独立空间 | `space:setPin` + `space:switch` 验 PIN 进 `PRIVATE`；页面标题 `从其他浏览器导入 · 独立空间`，底栏 `当前导入空间` 同步改口 |
-| 空间不串（[control]） | 独立空间那两份落盘是**密文**（`{"jbx":"1", iv, tag, data}`，文件里搜不到一条 URL），用同一把 Windows 登录钥匙（`keySource=dpapi`）解开后是 31 条书签 / 454 条历史；主空间那份仍是明文 31 条，**一条没多** |
+| 空间不串（[control]） | 独立空间那两份落盘是**密文**（`{"jbx":"1", iv, tag, data}`，文件里搜不到一条 URL），用同一把 Windows 登录钥匙（`keySource=dpapi`）解开后条数与主空间一致；主空间那份仍是明文，**一条没多** |
 | 只读承诺 | 跑前跑后 `%APPDATA%\JustBrowse` 的 `文件:大小:mtime` 快照逐字节相等 → `changed: null` |
 | 干净退出 | 主进程与渲染层日志里 `[renderer:` / `[import]` / `Error` 命中 0 行 |
 
-Edge 的量在那儿摆着（书签 45 条 / 历史 15093 条 / 密码 347 条，334 条 v20），探针不真的导 Edge——
-历史上限 `HISTORY_LIMIT = 10000` 会截，这条在产品里是有意的，界面上那条档案的读数如实写着 15093。
+Edge 的档案量更大（历史条数会超过 `HISTORY_LIMIT`），探针不真的导 Edge——
+历史上限 `HISTORY_LIMIT = 10000` 会截，这条在产品里是有意的，界面上那条档案的读数也如实写着原始条数。
 
 离线门：`npm test` 46 项（其中 10 项是这一刀的，见 `test/protocol.test.js` 的 `[7] 导入`）。
 

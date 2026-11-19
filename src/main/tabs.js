@@ -6,7 +6,7 @@
  * - renderer 通过 chrome:layout 通报 chrome 高度（含地址栏下拉展开），主进程据此排布 Web 视图
  * - 空间（对应 Android SpaceId）：全局一次切换，MAIN 主空间 / PRIVATE 独立空间。
  *   两者的 Cookie、站点存储、历史、书签、密码、下载之外的一切浏览数据各自独立；
- *   油猴脚本、广告过滤、UA、DNT、全局设置两个空间共用。切换不销毁标签，只换显示。
+ *   油猴脚本、广告过滤、UA、DNT、全局设置两个空间共用。空间二选一：切走时另一边整批销毁。
  * - Session：persist:main 主空间 / persist:private 独立空间（都是持久的）/ jb-incognito 无痕（不落历史、不写盘）
  * - 广告拦截 / 图片开关 / DNT / UA 去 Electron 特征 / 强制深色都在 session 与标签层统一处理
  * - 视频嗅探（media/sniffer.js）：网络层挂在本文件的 onHeadersReceived，页面层由 sniffer 自己跑脚本
@@ -45,7 +45,6 @@ class TabManager extends EventEmitter {
     this.chromeHeight = 0;
     /** 当前空间：每次冷启动回到主空间（与 Android SpaceController 一致） */
     this.space = SPACE_MAIN;
-    this.lastActiveBySpace = {};
     /** 属于别的空间、还没轮到建出来的标签：{ url, title, space }。没验证过就不加载页面 */
     this.pendingRestore = { [SPACE_MAIN]: [], [SPACE_PRIVATE]: [] };
     this.mainSession = electronSession.fromPartition(SPACE_PARTITION[SPACE_MAIN]);
@@ -204,7 +203,7 @@ class TabManager extends EventEmitter {
     wc.on('did-stop-loading', () => {
       tab.loading = false;
       this.setTabUrl(tab, wc.getURL() || tab.url);
-      this.dark.evaluate(wc, true);
+      this.dark.evaluate(wc);
       this.persistTabs();
       this.notify();
       // 页面停下后扫一次 DOM：MSE 播放器（B 站那类）的清单要等首帧请求才出现在网络上，
@@ -222,7 +221,7 @@ class TabManager extends EventEmitter {
     wc.on('did-navigate-in-page', (_, url, isMainFrame) => {
       if (isMainFrame) {
         this.setTabUrl(tab, url);
-        this.dark.evaluate(wc, false);
+        this.dark.evaluate(wc);
         this.notify();
       }
     });
@@ -245,7 +244,7 @@ class TabManager extends EventEmitter {
     });
     wc.on('dom-ready', () => {
       this.adblock.injectCosmetic(wc);
-      this.dark.evaluate(wc, false);
+      this.dark.evaluate(wc);
     });
     wc.on('enter-html-full-screen', () => this.emit('fullscreen', true));
     wc.on('leave-html-full-screen', () => this.emit('fullscreen', false));
@@ -267,6 +266,11 @@ class TabManager extends EventEmitter {
       if (input.type === 'keyDown' && this.handleShortcut(input)) event.preventDefault();
     });
     wc.on('audio-state-changed', () => { tab.audible = wc.isCurrentlyAudible(); this.notify(); });
+    // Ctrl+滚轮 / 触控板捏合：Chromium 只发「想缩放」的请求，真正改倍率得我们接住
+    wc.on('zoom-changed', (_, direction) => {
+      if (wc.isDestroyed()) return;
+      this.zoomBy(tab.id, direction === 'in' ? 1.1 : 1 / 1.1);
+    });
     wc.on('unresponsive', () => {
       console.warn(`[tabs] 标签 ${tab.id} 无响应（页面脚本把自己绕死了）: ${tab.url}`);
       safeSend(this.win, 'chrome:command', 'page-unresponsive');
@@ -349,7 +353,6 @@ class TabManager extends EventEmitter {
     if (tab.space !== this.space) return;
     if (!this.win || this.win.isDestroyed()) return; // 窗口没了还挂视图只会抛「Object has been destroyed」
     this.activeId = id;
-    this.lastActiveBySpace[tab.space] = id;
     for (const t of this.tabs) {
       if (t.view) {
         // 摘掉之前先把可见位落下去，否则后台标签在 Chromium 那边还挂着「可见」
@@ -368,22 +371,51 @@ class TabManager extends EventEmitter {
   }
 
   /**
-   * 切换空间：标签不销毁（另一空间的视图只是从窗口摘掉，页面状态保留）。
-   * 目标空间还没有标签时，给它开一个主页标签。
+   * 切换空间：两个空间二选一，离开的那一边整批销毁（连带页面进程一起关）。
+   * 只把视图从窗口摘掉是不够的 —— 隐藏的 WebContentsView 还在跑，后台视频会接着出声。
+   * 目标空间没有标签时给它开一个主页；冷启动留下的待恢复队列照旧在进来时建出来。
    */
   setSpace(space) {
     const next = normalizeSpace(space);
     if (next === this.space) return this.space;
+    this.destroySpaceTabs(this.space);
     this.space = next;
     this.takePendingRestore(next);
     const tabs = this.visibleTabs();
-    if (tabs.length) {
-      const remembered = tabs.find((t) => t.id === this.lastActiveBySpace[next]);
-      this.activate((remembered || tabs[tabs.length - 1]).id);
-    } else {
-      this.createTab({ url: HOME_URL });
-    }
+    if (tabs.length) this.activate(tabs[tabs.length - 1].id);
+    else this.createTab({ url: HOME_URL });
     return this.space;
+  }
+
+  /**
+   * 销毁某个空间的全部标签（含无痕）。只做销毁，不补替代标签 —— 下一步由 setSpace 决定。
+   * 关视图的顺序与 closeTab 一致：先撤嗅探记账，再关 webContents，最后从数组里摘掉。
+   */
+  destroySpaceTabs(space) {
+    const doomed = this.tabs.filter((t) => t.space === space);
+    if (!doomed.length) return 0;
+    for (const tab of doomed) {
+      this.media?.dropTab(tab.id);
+      if (tab.view) {
+        try {
+          if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
+        } catch (e) {
+          reportError(`space-close-${tab.id}`, e);
+        }
+        try {
+          if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(tab.view);
+        } catch (e) {
+          reportError(`space-detach-${tab.id}`, e);
+        }
+      }
+    }
+    const ids = new Set(doomed.map((t) => t.id));
+    this.tabs = this.tabs.filter((t) => !ids.has(t.id));
+    if (ids.has(this.activeId)) this.activeId = null;
+    this.pendingRestore[space] = [];
+    this.persistTabs();
+    console.log(`[tabs] 切出${SPACE_LABELS[space]}：销毁 ${doomed.length} 个标签`);
+    return doomed.length;
   }
 
   /** 把上次属于这个空间、还没建出来的标签建出来（只有验证进来后才会有这一刻） */
@@ -575,20 +607,47 @@ class TabManager extends EventEmitter {
     if (!t) return false;
     if (ctrl && !shift && key === 't') { this.createTab({}); return true; }
     if (ctrl && shift && key === 't') { this.createTab({ incognito: true }); return true; }
-    if (ctrl && key === 'w') { this.closeTab(t.id); return true; }
-    if (ctrl && key === 'r') { this.reload(t.id); return true; }
+    if (ctrl && !shift && key === 'w') { this.closeTab(t.id); return true; }
+    if (ctrl && !shift && key === 'r') { this.reload(t.id); return true; }
+    if (ctrl && !shift && key === 'l') { this.sendCommand('focus-address'); return true; }
+    if (ctrl && !shift && key === 'h') { this.sendCommand('history'); return true; }
+    if (ctrl && !shift && key === 'j') { this.sendCommand('downloads'); return true; }
+    if (ctrl && shift && key === 'o') { this.sendCommand('bookmarks'); return true; }
     if (key === 'f5') { this.reload(t.id); return true; }
-    if (ctrl && key === 'f') { this.emit('command', 'find'); return true; }
-    if (ctrl && key === 'd') { this.emit('command', 'bookmark'); return true; }
-    if (ctrl && key === '=') { this.setZoom(t.id, (this.tabWebContents(t.id)?.getZoomFactor() || 1) * 1.1); return true; }
-    if (ctrl && key === '-') { this.setZoom(t.id, (this.tabWebContents(t.id)?.getZoomFactor() || 1) / 1.1); return true; }
+    if (ctrl && !shift && key === 'f') { this.sendCommand('find'); return true; }
+    if (ctrl && !shift && key === 'd') { this.emit('command', 'bookmark'); return true; }
+    if (ctrl && (key === '=' || key === '+')) { this.zoomBy(t.id, 1.1); return true; }
+    if (ctrl && (key === '-' || key === '_')) { this.zoomBy(t.id, 1 / 1.1); return true; }
     if (ctrl && key === '0') { this.setZoom(t.id, 1); return true; }
-    if (ctrl && key === 'tab') { this.cycleTab(1); return true; }
+    if (ctrl && !shift && key === 'tab') { this.cycleTab(1); return true; }
     if (ctrl && shift && key === 'tab') { this.cycleTab(-1); return true; }
+    if (ctrl && key === 'pagedown') { this.cycleTab(1); return true; }
+    if (ctrl && key === 'pageup') { this.cycleTab(-1); return true; }
+    if (ctrl && !shift && /^[1-9]$/.test(key)) { this.jumpToTab(Number(key)); return true; }
     if (input.alt && key === 'arrowleft') { this.goBack(t.id); return true; }
     if (input.alt && key === 'arrowright') { this.goForward(t.id); return true; }
     if (key === 'f11') { this.win.setFullScreen(!this.win.isFullScreen()); return true; }
     return false;
+  }
+
+  /**
+   * 把快捷键转给 chrome 界面。先把焦点交还给顶栏所在的 webContents ——
+   * 否则焦点还留在网页视图里，地址栏/查找框虽然「激活」了却收不到键盘。
+   */
+  sendCommand(cmd) {
+    try { this.win.webContents.focus(); } catch (_) { /* 窗口正在关 */ }
+    this.emit('command', cmd);
+  }
+
+  /** Ctrl+1..8 定位第 n 个标签，Ctrl+9 去最后一个（和 Chrome 一致） */
+  jumpToTab(n) {
+    const tabs = this.visibleTabs();
+    const tab = n === 9 ? tabs[tabs.length - 1] : tabs[n - 1];
+    if (tab) this.activate(tab.id);
+  }
+
+  zoomBy(id, factor) {
+    this.setZoom(id, (this.tabWebContents(id)?.getZoomFactor() || 1) * factor);
   }
 
   cycleTab(delta) {
