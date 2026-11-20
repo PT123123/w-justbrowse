@@ -58,6 +58,11 @@ html, body {
   user-select: none;
 }
 
+/* 首帧兜底：body.dark 要等 app.js 拿到设置才挂上，这段空窗先按系统配色铺底，免得启动时闪一下白 */
+@media (prefers-color-scheme: dark) {
+  html, body { background: #1b1d21; }
+}
+
 button { font-family: inherit; color: inherit; background: none; border: none; cursor: pointer; }
 input, select, textarea { font-family: inherit; color: var(--text); }
 

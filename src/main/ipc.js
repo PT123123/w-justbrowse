@@ -354,9 +354,11 @@ function registerIpc(ctx) {
       if (value === false) media.clearAll();
       push('sniff:state', sniffView());
     }
-    if (key === 'forceDarkPages' || key === 'themeMode') {
-      // 网页侧深色重算（关就撤样式，开就重新判定）
-      for (const t of tabManager.tabs) if (t.view) dark.evaluate(t.view.webContents);
+    if (key === 'forceDarkPages' || key === 'themeMode' || key === 'javaScriptEnabled') {
+      // 网页侧深色重算（关就撤样式，开就重新判定），视图底布也跟着主题换；
+      // 用户手动开回来时要允许重加（页面跳转不许重加，见 DarkMode.evaluate）
+      for (const t of tabManager.tabs) if (t.view) dark.evaluate(t.view.webContents, { readd: true });
+      tabManager.applyViewBackgrounds();
     }
     push('theme:changed', {
       mode: store.settings.data.themeMode,

@@ -13,7 +13,7 @@
  */
 
 const path = require('path');
-const { WebContentsView, Menu, MenuItem, app, session: electronSession } = require('electron');
+const { WebContentsView, Menu, MenuItem, app, session: electronSession, nativeTheme } = require('electron');
 const { EventEmitter } = require('events');
 
 const { SPACE_MAIN, SPACE_PRIVATE, SPACE_LABELS, normalizeSpace } = require('./store');
@@ -53,6 +53,21 @@ class TabManager extends EventEmitter {
     this.setupSession(this.mainSession);
     this.setupSession(this.privateSession);
     this.setupSession(this.incognitoSession);
+    // 系统明暗跟着设置变时，已存在的网页视图底布也要一起换，不然新页面画出来之前会露一帧旧底色
+    nativeTheme.on('updated', () => this.applyViewBackgrounds());
+  }
+
+  /** 网页视图的底布：深色强制反相时用暗底，免得两次文档之间露出白块 */
+  viewBackground() {
+    return this.dark.active ? '#1b1d21' : '#ffffff';
+  }
+
+  applyViewBackgrounds() {
+    const color = this.viewBackground();
+    for (const tab of this.tabs) {
+      if (!tab.view || tab.view.webContents.isDestroyed()) continue;
+      try { tab.view.setBackgroundColor(color); } catch (_) { /* 视图正在销毁 */ }
+    }
   }
 
   /** ===== session 层 ===== */
@@ -148,6 +163,8 @@ class TabManager extends EventEmitter {
         },
       });
       tab.view = view;
+      // 先铺底布再导航：新文档第一帧到来之前，这块区域不会露出默认白底
+      view.setBackgroundColor(this.viewBackground());
       const wc = view.webContents;
       this.attachWebContents(tab, wc);
       this.applySettingsToWebContents(wc);
