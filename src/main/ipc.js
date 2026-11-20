@@ -52,6 +52,16 @@ function registerIpc(ctx) {
   ipcMain.handle('chrome:layout', (_, { height }) => tabManager.setChromeHeight(Math.round(height)));
 
   /**
+   * 把键盘焦点从网页视图要回界面层。WebContentsView 和 chrome 是两套键盘焦点：
+   * 鼠标点顶栏只会改 DOM 焦点，键盘焦点可能还在网页里——地址栏看着已激活、打的字却全进网页
+   * （最大化后实测必现：activeElement 是 #address，SendKeys 打的字符一个都没进去）。
+   */
+  ipcMain.handle('chrome:focus', () => {
+    try { if (win && !win.isDestroyed()) win.webContents.focus(); } catch (_) { /* 窗口正在关 */ }
+    return null;
+  });
+
+  /**
    * 顶栏 ⋮ 菜单：必须走原生菜单。
    * 网页标签是 WebContentsView（原生子视图），永远画在 chrome 渲染层之上；DOM 面板只要伸进内容区
    * 就会被整张网页盖住，只剩顶边几个像素 —— 现象就是「点了 ⋮ 什么都不出来」。

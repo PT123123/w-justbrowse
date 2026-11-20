@@ -9,7 +9,7 @@ contextBridge.exposeInMainWorld('jb', {
   invoke: (channel, payload) => {
     const allowed = [
       'app:info', 'app:openExternal', 'app:openLog',
-      'chrome:layout', 'menu:popup', 'win:minimize', 'win:maximize',
+      'chrome:layout', 'chrome:focus', 'menu:popup', 'win:minimize', 'win:maximize',
       'tabs:action', 'tabs:get',
       'space:get', 'space:switch', 'space:lockStatus', 'space:setPin', 'space:removePin', 'space:setHello',
       'bookmarks:list', 'bookmarks:add', 'bookmarks:remove',

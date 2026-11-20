@@ -339,11 +339,33 @@ function navigateActive(url) {
   jbi.invoke('tabs:action', { cmd: 'navigate', id: t.id, url });
 }
 
+/**
+ * Ctrl+Enter 补全：和其他浏览器一样，把裸词补成 https://www.<词>.com。
+ * 带空格（按搜索处理）、已有协议（http:/jb:/file:）或本身已带顶级域时不多加后缀。
+ */
+function ctrlEnterUrl(raw) {
+  if (!raw || /\s/.test(raw) || /^[a-z][a-z0-9+.-]*:/i.test(raw)) return raw;
+  const m = /^([^/?#]+)([\s\S]*)$/.exec(raw);
+  let host = m[1];
+  const rest = m[2];
+  if (!/^www\./i.test(host)) host = 'www.' + host;
+  if (!/\.[a-z]{2,}$/i.test(host)) host += '.com';
+  return 'https://' + host + rest;
+}
+
 /** 地址联想 */
 const addrInput = $('#address');
 const dropdown = $('#addr-dropdown');
 let suggestionItems = [];
 let sugIndex = -1;
+
+/**
+ * 网页是 WebContentsView（原生子视图），它的键盘焦点和渲染层的 DOM 焦点是两套。
+ * 鼠标点顶栏只会改 DOM 焦点，键盘焦点可能还留在网页里 —— 地址栏看着已激活，打的字却全进网页
+ * （最大化后实测必现：activeElement 是 #address，字符一个没进去）。所以顶栏里任何一次按下
+ * 都先把界面层的键盘焦点要回来；DOM 焦点不受影响，该落到哪个输入框还落哪个。
+ */
+document.addEventListener('pointerdown', () => { jbi.invoke('chrome:focus').catch(() => {}); }, true);
 
 async function updateSuggestions(q) {
   const query = q.trim().toLowerCase();
@@ -416,7 +438,8 @@ addrInput.addEventListener('keydown', (e) => {
   } else if (e.key === 'Enter') {
     e.preventDefault();
     closeDropdown();
-    navigateActive(addrInput.value.trim());
+    const raw = addrInput.value.trim();
+    navigateActive(e.ctrlKey || e.metaKey ? ctrlEnterUrl(raw) : raw);
     addrInput.blur();
   } else if (e.key === 'Escape') {
     closeDropdown();
