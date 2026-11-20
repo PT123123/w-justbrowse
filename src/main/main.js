@@ -132,9 +132,8 @@ function createWindow() {
       variant: store.settings.data.darkThemeVariant,
       shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
     });
-    // 深浅切换（含跟随系统时 OS 变了）→ 已打开的网页重新判定一次要不要反相
-    // 这是用户手动换主题，允许把之前撤掉的反相加回来
-    for (const t of tabManager?.tabs || []) if (t.view) dark.evaluate(t.view.webContents, { readd: true });
+    // 深浅切换（含跟随系统时 OS 变了）→ 已打开的网页重新算一遍原生覆盖 / CSS 兜底
+    tabManager?.applyThemeToTabs().catch(() => {});
   });
 }
 

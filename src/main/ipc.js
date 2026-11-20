@@ -365,9 +365,8 @@ function registerIpc(ctx) {
       push('sniff:state', sniffView());
     }
     if (key === 'forceDarkPages' || key === 'themeMode' || key === 'javaScriptEnabled') {
-      // 网页侧深色重算（关就撤样式，开就重新判定），视图底布也跟着主题换；
-      // 用户手动开回来时要允许重加（页面跳转不许重加，见 DarkMode.evaluate）
-      for (const t of tabManager.tabs) if (t.view) dark.evaluate(t.view.webContents, { readd: true });
+      // 网页侧深色重算（开就压黑、关就撤），视图底布也跟着主题换
+      tabManager.applyThemeToTabs().catch(() => {});
       tabManager.applyViewBackgrounds();
     }
     push('theme:changed', {

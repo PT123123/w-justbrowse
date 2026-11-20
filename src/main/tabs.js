@@ -138,7 +138,10 @@ class TabManager extends EventEmitter {
       muted: false,
     };
     this.tabs.push(tab);
-    if (/^https?:/i.test(url) || url.startsWith('file:')) this.ensureView(tab);
+    if (/^https?:/i.test(url) || url.startsWith('file:')) {
+      this.ensureView(tab);
+      this.loadWeb(tab, tab.url).catch(() => {});
+    }
     // 不属于当前空间的标签一律留在后台：activate 会拒绝跨空间，切空间只能走 setSpace（那里才做验证）
     if (!background && tabSpace === this.space) this.activate(tab.id);
     this.persistTabs();
@@ -168,13 +171,7 @@ class TabManager extends EventEmitter {
       const wc = view.webContents;
       this.attachWebContents(tab, wc);
       this.applySettingsToWebContents(wc);
-      // 关脚本的命令要在第一次导航之前发：命令会在帧建好时投递，页面脚本从头就没机会跑
-      const jsGate = this.applyJsSetting(tab);
-      if (tab.url && tab.url !== 'about:blank' && !wc.getURL()) {
-        const load = () => wc.loadURL(tab.url).catch(() => {});
-        // 这时渲染进程还没起来，命令的 ack 回不来（实测 3s 超时），导航最多陪它等 1.2s，不能把标签卡死
-        if (jsGate) Promise.race([jsGate, sleep(1200)]).then(load); else load();
-      }
+      this.applyJsSetting(tab);
       // 只有当前标签才挂进窗口；后台标签等 activate 时再挂，避免一块没布局过的视图盖在页面上
       if (tab.id === this.activeId && this.win && !this.win.isDestroyed()) {
         // 先把尺寸摆好再挂：0×0 挂进去会被当成看不见的页面（见 layoutOne）
@@ -183,6 +180,25 @@ class TabManager extends EventEmitter {
       }
     }
     return tab.view;
+  }
+
+  /**
+   * 统一的网页加载入口。强制深色必须在文档创建前就位，所以顺序不能反：
+   * 先预热（about:blank → attach 调试器 → 开原生覆盖），再落「关脚本」命令，最后才导航。
+   * 在 did-start-loading 才 attach 实测要 427ms，命令落不到新文档上，那一页会整页发白。
+   */
+  async loadWeb(tab, url) {
+    const wc = this.tabWebContents(tab.id);
+    if (!wc || !/^(https?|file):/i.test(String(url))) return;
+    if (this.dark.active) await this.dark.prime(wc);
+    if (wc.isDestroyed()) return;
+    await this.dark.beforeNavigate(wc, url);
+    if (wc.isDestroyed()) return;
+    const gate = this.applyJsSetting(tab);
+    // 这时渲染进程刚起来，命令的 ack 回不来（实测 3s 超时），导航最多陪它等 1.2s
+    if (gate) await Promise.race([gate, sleep(1200)]);
+    if (wc.isDestroyed()) return;
+    wc.loadURL(url).catch(() => {});
   }
 
   /**
@@ -195,13 +211,16 @@ class TabManager extends EventEmitter {
     const wc = tab.view?.webContents;
     if (!wc || wc.isDestroyed()) return null;
     if (this.store.settings.data.javaScriptEnabled !== false) {
-      if (wc.debugger.isAttached()) { try { wc.debugger.detach(); } catch (_) { /* noop */ } }
+      // 调试器也可能被「原生深色覆盖」占着，那边还要用就不能摘
+      if (wc.debugger.isAttached() && !this.dark.keepAttached(wc)) {
+        try { wc.debugger.detach(); } catch (_) { /* noop */ }
+      }
       return null;
     }
-    if (wc.debugger.isAttached()) return null;
     const t0 = Date.now();
     try {
-      wc.debugger.attach('1.3');
+      if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+      // 每次导航都重发一遍：首次 attach 时渲染进程可能还没起来，命令会丢
       return wc.debugger.sendCommand('Emulation.setScriptExecutionDisabled', { value: true })
         .then(() => console.log(`[tabs] 关脚本已生效（标签 ${tab.id}，+${Date.now() - t0}ms）`))
         .catch((e) => console.warn(`[tabs] 关脚本命令失败（标签 ${tab.id}）:`, e.message));
@@ -215,12 +234,34 @@ class TabManager extends EventEmitter {
     for (const t of this.tabs) this.applyJsSetting(t);
   }
 
+  /**
+   * 主题 / 强制深色设置变了：重算每个标签的原生覆盖，再决定调试器要不要摘。
+   * 必须等 refresh 落完再动调试器：切回浅色时要先把 override 关掉，
+   * 先 detach 的话那条命令发不出去，页面会一直停在深色。
+   */
+  async applyThemeToTabs() {
+    for (const t of this.tabs) {
+      const wc = t.view?.webContents;
+      if (!wc || wc.isDestroyed()) continue;
+      try { await this.dark.refresh(wc); } catch (_) { /* 单个标签失败不拖累其余 */ }
+      if (wc.isDestroyed()) continue;
+      this.applyJsSetting(t);
+    }
+  }
+
   attachWebContents(tab, wc) {
     wc.on('did-start-loading', () => { tab.loading = true; this.notify(); });
+    // 站内点链接换站时也要在文档创建前把原生覆盖摆好：已知回退站（B 站）要关掉原生，
+    // 免得它和 preload 插的反相样式叠在一起闪一下
+    wc.on('did-start-navigation', (_, url, isInPlace, isMainFrame) => {
+      if (!isMainFrame || isInPlace || !/^https?:/i.test(url)) return;
+      this.dark.beforeNavigate(wc, url).catch(() => {});
+    });
     wc.on('did-stop-loading', () => {
       tab.loading = false;
       this.setTabUrl(tab, wc.getURL() || tab.url);
-      this.dark.evaluate(wc);
+      // 页面停下才截得到完整的首屏：截一帧看原生算法有没有把这个站压黑
+      this.dark.evaluate(wc, { measure: tab.id === this.activeId }).catch(() => {});
       this.persistTabs();
       this.notify();
       // 页面停下后扫一次 DOM：MSE 播放器（B 站那类）的清单要等首帧请求才出现在网络上，
@@ -238,7 +279,7 @@ class TabManager extends EventEmitter {
     wc.on('did-navigate-in-page', (_, url, isMainFrame) => {
       if (isMainFrame) {
         this.setTabUrl(tab, url);
-        this.dark.evaluate(wc);
+        this.dark.evaluate(wc).catch(() => {});
         this.notify();
       }
     });
@@ -261,8 +302,10 @@ class TabManager extends EventEmitter {
     });
     wc.on('dom-ready', () => {
       this.adblock.injectCosmetic(wc);
-      this.dark.evaluate(wc);
+      this.dark.evaluate(wc).catch(() => {});
     });
+    // DevTools 开着时调试器让给了它（页面暂时回到浅色），关掉后把原生覆盖接回来
+    wc.on('devtools-closed', () => this.dark.resume(wc));
     wc.on('enter-html-full-screen', () => this.emit('fullscreen', true));
     wc.on('leave-html-full-screen', () => this.emit('fullscreen', false));
     wc.on('found-in-page', (_, result) => this.emit('find-result', result));
@@ -307,6 +350,8 @@ class TabManager extends EventEmitter {
    */
   setTabUrl(tab, url) {
     if (!url) return;
+    // 深色预热会先走一趟 about:blank，那不是用户要看的地址，别让它顶掉标签地址
+    if (url === 'about:blank') return;
     if (tab.errorUrl && url.startsWith('data:')) return;
     tab.errorUrl = null;
     tab.url = url;
@@ -380,7 +425,11 @@ class TabManager extends EventEmitter {
     if (tab.view) {
       this.layoutOne(tab); // 先摆尺寸与可见位，再挂进窗口（0×0 挂进去会被当成看不见的页面）
       this.win.contentView.addChildView(tab.view);
-      if (!tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
+      if (!tab.view.webContents.isDestroyed()) {
+        tab.view.webContents.focus();
+        // 后台标签加载时截不到帧；切到前台补判定，顺便把预热失败的标签补压黑
+        this.dark.refresh(tab.view.webContents).catch(() => {});
+      }
     }
     this.media?.pushActive(tab);
     this.persistTabs();
@@ -475,7 +524,7 @@ class TabManager extends EventEmitter {
       if (tab.view) {
         this.win.contentView.addChildView(tab.view);
         this.layoutOne(tab);
-        tab.view.webContents.loadURL(target).catch(() => {});
+        this.loadWeb(tab, target).catch(() => {});
         tab.view.webContents.focus();
       }
       this.notify();
@@ -555,10 +604,15 @@ class TabManager extends EventEmitter {
     }
   }
 
-  toggleDevTools(id) {
+  async toggleDevTools(id) {
     const wc = this.tabWebContents(id);
     if (!wc) return;
-    if (wc.debugger.isAttached()) return this.emit('command', 'devtools-blocked');
+    if (wc.debugger.isAttached()) {
+      // 关脚本也占着调试器，那一份让不出来
+      if (this.store.settings.data.javaScriptEnabled === false) return this.emit('command', 'devtools-blocked');
+      // 原生深色占着调试器：先关覆盖、让出来；关掉 DevTools 后由 devtools-closed 里的 resume 接回去
+      await this.dark.suspend(wc);
+    }
     wc.toggleDevTools();
   }
 
@@ -720,8 +774,12 @@ class TabManager extends EventEmitter {
     add('重新加载', () => this.reload(tab.id));
     menu.append(new MenuItem({ type: 'separator' }));
     const wc = this.tabWebContents(tab.id);
-    if (wc && !wc.debugger.isAttached()) {
-      add('检查元素', () => wc.inspectElement(params.x, params.y));
+    // 关脚本时调试器让不出来，这条只能没有
+    if (wc && this.store.settings.data.javaScriptEnabled !== false) {
+      add('检查元素', async () => {
+        if (wc.debugger.isAttached() && !(await this.dark.suspend(wc))) return;
+        wc.inspectElement(params.x, params.y);
+      });
     }
     menu.popup({ window: this.win });
   }

@@ -1,35 +1,33 @@
 'use strict';
 /**
- * 网页强制深色 — Android core/webview/DarkModeInjector.kt 的等价实现（CSS 方案）。
+ * 网页强制深色 —— 主路径换成 Chromium 原生自动深色（CDP Emulation.setAutoDarkModeOverride），
+ * 原生算法跳过的「压完还是亮」的站点再退回 CSS 反相。
  *
- * 两层：
- * 1. 早期反相：gm-preload 在 document-start 拿这里下发的 DARK_CSS 直接插 <style id="jb-dark">，
- *    把「新导航早段的白底闪烁」从源头掐掉；主进程在 dom-ready 再兜一次。
- * 2. 智能判定 smartScript()：站点自带 dark color-scheme、html 画布本来就是深色、
- *    或采样到的背景本来就暗 → 撤掉反相，还它本来的颜色。判不出来（视图没排版 / 整屏都是图片）
- *    时保持现状：已撤的不再加回、也不中途露白 —— 否则深色站的 SPA 路由一跳就会被反成浅色（抖音实测）。
+ * 为什么不再默认用 CSS 反相：html{filter:invert(1)} 把整页交给合成器换色，Chromium 只能给
+ * 文字用灰度抗锯齿（实测彩色次像素边缘 0%，正常页约 2%），中文小字看着发虚。
+ * 原生 auto dark 在绘制阶段换色，保留子像素抗锯齿；已经是深色的站点也不会被乱翻。
  *
- * 媒体元素（img/video/canvas/svg/iframe…）二次反相还原，颜色亮度不变。
- * prefers-color-scheme 由 nativeTheme.themeSource 全局下发，这里不再仿真。
+ * 两个硬时序（都是实测踩出来的）：
+ * 1. override 必须在该文档创建之前就位，否则首帧仍是白的。新建 WebContents 先加载
+ *    about:blank → attach 调试器 → 开 override → 再导航真实地址，首帧就是深色。
+ * 2. 深色期间调试器必须保持 attach：detach 后 override 会跨导航丢失。
+ *    代价是该 webContents 打不开 DevTools，由 TabManager 在开 DevTools 前 suspend() 让位。
+ *
+ * 兜底判据：页面停下后截一张图，整页平均亮度 > 0.62 说明原生没压黑（实测 B 站 0.65，
+ * bing/知乎/百度/腾讯视频/抖音都正常变深）。记下这个 origin，关掉原生覆盖、改用 CSS 反相；
+ * 同一会话内再打开该站时由 preload 在 document-start 直接插样式，不再先亮一下。
  */
 
 const { nativeTheme } = require('electron');
 
 const STYLE_ID = 'jb-dark';
 
-/**
- * 只下反相滤镜，绝不顺手改 html/body 的背景色：
- * 桌面 Chromium 里根元素的背景会传播到画布（canvas），而 `filter` 连画布一起反 —— 
- * 一旦写上 `html{background:#121212}`，反出来就是 #EDEDED 的浅底，
- * 配上同样被反成 #EEE 的黑字，整页对比度归零（实拍 meanLum 0.847、contrastEdges 0）。
- * 让站点自己的白底去反相，才是黑底白字。
- */
+/** 只在原生算法压不黑的站点上用：媒体元素二次反相还原，视频全屏时播放器黑边不发白 */
 const DARK_CSS = [
   'html{filter:invert(1) hue-rotate(180deg) !important;}',
   'img,video,canvas,svg,iframe,embed,object{filter:invert(1) hue-rotate(180deg) !important;}',
   // 视频全屏时播放器的黑底/黑边在反相后会变成一圈白（B 站实测整屏亮度 0.566 → 0.148）；
   // 对「含 video 的全屏元素」再反一次正好抵消祖先滤镜，播放器和字幕都恢复原色。
-  // 只挑含 video 的：文章/图片全屏仍跟着整页变深，不至于突然整屏发亮。
   // 容器抵消了一层，里面的媒体/画布就不能再各自抵消一次（不然视频颜色会反过来），一并关掉
   ':fullscreen:has(video){filter:invert(1) hue-rotate(180deg) !important;}',
   ':fullscreen:has(video) img,:fullscreen:has(video) video,:fullscreen:has(video) canvas,',
@@ -37,218 +35,265 @@ const DARK_CSS = [
   ':fullscreen:has(video) object{filter:none !important;}',
 ].join('');
 
-/** 只在主框架生效：iframe 文档若也被反相，父文档对 iframe 元素的二次反相会把它还原成白块 */
-function jbSmart(settleOnly, allowReadd) {
-  var root = document.documentElement;
-  if (!root) return 'no-root';
-  var s = document.getElementById('jb-dark');
-  if (cssHasDark()) { if (s) s.remove(); return 'site-dark'; }
-  var dark = pageIsAlreadyDark();
-  // null = 量不准（视图没排版 / 整屏都是图片，看不出底色）。这时保持现状：
-  // 站点本来就深色时，不能被下一跳 SPA 路由又反成浅色；站点浅色时也不能半路露白
-  if (dark === true) { if (s) s.remove(); return 'page-dark'; }
-  if (dark === null) return s ? 'keep-dark' : 'keep-light';
-  // 补救轮只许撤不许加：浅色站的反相在 document-start 就由 preload 插好了，轮不到这里补
-  if (settleOnly) return s ? 'keep-dark' : 'keep-light';
-  if (!s) {
-    // <html> 上留着 document-start 注入的标记、样式却没了 = 这一页被判成深色撤过反相。
-    // 深色站 SPA 路由/前进后退的那一瞬常被量成浅色，在这里再插一次就是整页白闪，
-    // 所以只有用户手动换主题/改设置（allowReadd）才允许加回来
-    if (!allowReadd && root.hasAttribute('data-jb-dark-early')) return 'kept-undone';
-    var st = document.createElement('style');
-    st.id = 'jb-dark';
-    st.textContent = window.__jbDarkCss || '';
-    root.appendChild(st);
-  }
-  return 'ok';
+/** 0.62 × 255（sRGB 灰度按 0-255 平均，不做伽马校正）：超过它就算「原生没压黑」 */
+const BRIGHT_LIMIT = 158;
 
-  function cssHasDark() {
-    try {
-      var cs = (getComputedStyle(root).colorScheme || '') + ' ' +
-               (getComputedStyle(document.body || root).colorScheme || '');
-      return cs.toLowerCase().indexOf('dark') !== -1;
-    } catch (e) { return false; }
-  }
-
-  /**
-   * 站点自己把画布刷成了深色（html 背景不透明且暗，body 没再盖一层浅色）：
-   * 这是「站点本来就有深色主题」最硬的信号 —— 抖音的 html 就是 #16181F。
-   * 单看它不必等排版和采样；body 是浅色时不算，免得把「黑底白卡片」的浅色站认错。
-   */
-  function canvasIsDark() {
-    try {
-      var rb = bgAt(root);
-      if (!rb || luminance(rb[0], rb[1], rb[2]) >= 0.2) return false;
-      var bb = document.body ? bgAt(document.body) : null;
-      return !bb || luminance(bb[0], bb[1], bb[2]) < 0.2;
-    } catch (e) { return false; }
-  }
-
-  /** 返回 true=本来就深、false=浅色、null=量不准（保持现状） */
-  function pageIsAlreadyDark() {
-    try {
-      var w = window.innerWidth, h = window.innerHeight;
-      // 还没排版（视图未挂载/尺寸为 0）时 elementFromPoint 全是 null，这属于「量不到」
-      if (w < 16 || h < 16) return null;
-      if (canvasIsDark()) return true;
-      var pts = [0.08, 0.25, 0.5, 0.75, 0.92];
-      var sum = 0, cnt = 0;
-      for (var yi = 0; yi < pts.length; yi++) {
-        for (var xi = 0; xi < pts.length; xi++) {
-          var x = Math.min(w - 1, Math.max(0, Math.floor(w * pts[xi])));
-          var y = Math.min(h - 1, Math.max(0, Math.floor(h * pts[yi])));
-          var rgb = bgAt(document.elementFromPoint(x, y));
-          if (!rgb) continue;
-          sum += luminance(rgb[0], rgb[1], rgb[2]);
-          cnt++;
-        }
-      }
-      // 有效采样点太少 = 整屏都是图片/播放器/透明层，判断不了，绝不据此改现状
-      if (cnt < 6) return null;
-      return (sum / cnt) < 0.2;
-    } catch (e) { return null; }
-  }
-
-  function parseRgba(c) {
-    if (!c) return null;
-    var m = /rgba?\(([^)]+)\)/.exec(c);
-    if (!m) return null;
-    var p = m[1].split(',').map(function (v) { return parseFloat(v); });
-    if (p.length < 3) return null;
-    var a = p.length > 3 ? p[3] : 1;
-    if (!(a > 0)) return null;
-    return [p[0], p[1], p[2], a];
-  }
-
-  /**
-   * 元素实际显示出来的底色：沿祖先链把半透明层逐层合成。
-   * 不能只看「谁先有个 backgroundColor 就用谁」—— 腾讯视频整页是 rgba(255,255,255,.08)
-   * 的卡片叠在 #141414 上，按颜色值算成白色就会把深色站判成浅色，反相再也撤不掉。
-   */
-  function bgAt(el) {
-    var layers = [];
-    for (var n = el; n; n = n.parentElement) {
-      var c = parseRgba(getComputedStyle(n).backgroundColor);
-      if (c) { layers.push(c); if (c[3] >= 0.999) break; }
-    }
-    if (!layers.length) return null;
-    var r = 0, g = 0, b = 0, a = 0;
-    for (var i = layers.length - 1; i >= 0; i--) {
-      var L = layers[i];
-      var na = L[3] + a * (1 - L[3]);
-      if (na <= 0) continue;
-      r = (L[0] * L[3] + r * a * (1 - L[3])) / na;
-      g = (L[1] * L[3] + g * a * (1 - L[3])) / na;
-      b = (L[2] * L[3] + b * a * (1 - L[3])) / na;
-      a = na;
-    }
-    // 合到底还是半透明（画布露在外面），说不清真实观感，算量不准
-    return a < 0.5 ? null : [r, g, b];
-  }
-
-  function luminance(r, g, b) {
-    function f(v) {
-      v /= 255;
-      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
-    }
-    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-  }
-}
-
-/** 反相样式就位需要 CSS 文本：随判定脚本一起递进去，避免页面里留两份常量 */
-function smartScript(settleOnly, allowReadd) {
-  return `(function(){try{window.__jbDarkCss=${JSON.stringify(DARK_CSS)};`
-    + `return (${jbSmart.toString()})(${settleOnly ? 'true' : 'false'}, ${allowReadd ? 'true' : 'false'});}catch(e){return 'err:' + e;}})();`;
-}
-
-const REMOVE_SCRIPT = `(function(){try{var s=document.getElementById(${JSON.stringify(STYLE_ID)});if(s)s.remove();}catch(e){}})();`;
-
-/**
- * 走 CDP 的 DOM 域摘掉那条反相样式：纯节点操作，一行页面脚本都不执行。
- * 触发条件是上面 executeJavaScript 被拒 —— 也就是这个标签的 JavaScript 被设置关掉了
- * （关掉它的正是本应用自己挂的调试器，所以这里 sendCommand 一定有人接）。
- * 只做「撤」：Chrome 130 的 CDP 里没有插节点又不跑脚本的命令（DOM.insertAdjacentHTML 直接 -32601 wasn't found），
- * 所以关脚本的标签要把反相「加」回来，得等页面重新加载由 preload 在 document-start 插。
- */
-async function removeOverlayByCdp(wc) {
+function originOf(url) {
   try {
-    await wc.debugger.sendCommand('DOM.enable');
-    const { root } = await wc.debugger.sendCommand('DOM.getDocument', { depth: 1 });
-    const overlay = (await wc.debugger.sendCommand('DOM.querySelector', { nodeId: root.nodeId, selector: `#${STYLE_ID}` })).nodeId;
-    if (!overlay) return;
-    await wc.debugger.sendCommand('DOM.removeNode', { nodeId: overlay });
-  } catch (e) {
-    // 页面已经走了、或调试器不在我们手上：维持现状。协议报错原样吐出来，不然这种「开关没反应」无从查起
-    console.warn(`[dark] CDP 撤反相样式失败: ${e && e.message}`);
+    const u = new URL(url);
+    return /^https?:$/.test(u.protocol) ? u.origin : '';
+  } catch (_) {
+    return '';
   }
 }
 
 class DarkMode {
   constructor({ store }) {
     this.store = store;
-    /** wc.id → 补救定时器。同一标签连续导航时只保留最后一批 */
-    this.settleTimers = new Map();
+    /** origin → true：原生算法压不黑的站点，本会话内走 CSS 反相 */
+    this.fallbackOrigins = new Set();
+    /** wc.id → { native, cssKey, measured } */
+    this.states = new Map();
+    /** wc.id → true：用户开了 DevTools，调试器让出去了 */
+    this.devOpen = new Set();
+    /** wc.id → 补测定时器 */
+    this.retryTimers = new Map();
   }
 
   /** 深色主题已生效 且 用户没关掉「网页强制深色」 */
   get active() {
     if (this.store.settings.data.forceDarkPages === false) return false;
-    // 关掉页面脚本时，preload 里的判定/自纠正会被 CDP 的 setScriptExecutionDisabled 一起停掉，
-    // 主进程 executeJavaScript 也只会 reject —— 没有判定就不能反：
-    // 宁可不上反相，也不把站点自带的深色反成浅色
-    if (this.store.settings.data.javaScriptEnabled === false) return false;
     return nativeTheme.shouldUseDarkColors;
   }
 
-  /** 交给 preload 的 document-start 配置 */
-  earlyConfig({ topFrame } = {}) {
-    return { dark: this.active, topFrame: topFrame !== false, styleId: STYLE_ID, css: this.active ? DARK_CSS : '' };
+  /** 当前这个标签是不是还在靠原生覆盖（决定了调试器能不能让出去） */
+  keepAttached(wc) {
+    if (!wc || wc.isDestroyed() || !this.active) return false;
+    const st = this.states.get(wc.id);
+    return !!st && st.native && !this.devOpen.has(wc.id);
   }
 
-  evaluate(wc, { readd = false } = {}) {
-    if (!wc || wc.isDestroyed()) return;
-    if (!/^(https?|file):/i.test(wc.getURL() || '')) return;
-    if (!this.active) {
-      this.cancelSettle(wc);
-      return this.remove(wc);
-    }
-    // 页面脚本被设置关掉时 executeJavaScript 直接 reject。这一路不做补偿：
-    // 反相样式此时已经由 preload 在 document-start 插进 <html>（早期注入不吃页面脚本），维持现状即可；
-    // 若那次导航时强制深色是关着的，样式本来就不在，而 Chrome 130 的 CDP 没有「插节点且不跑脚本」的命令
-    // （DOM.insertAdjacentHTML 实测 -32601 wasn't found），只能等下一次加载由 preload 补上。
-    // readd 只在用户手动改主题/设置时给：页面自己的跳转不许把已经撤掉的反相再插回来（深色站会白闪）
-    wc.executeJavaScript(smartScript(false, readd)).catch(() => {});
-    this.scheduleSettle(wc);
+  isFallback(url) {
+    const origin = originOf(url);
+    return !!origin && this.fallbackOrigins.has(origin);
+  }
+
+  /** 交给 preload 的 document-start 配置：只有已知回退站才下发反相样式 */
+  earlyConfig({ url, topFrame } = {}) {
+    const dark = this.active;
+    return {
+      dark,
+      topFrame: topFrame !== false,
+      styleId: STYLE_ID,
+      css: dark && this.isFallback(url) ? DARK_CSS : '',
+    };
+  }
+
+  /** 新建标签的 wc.id → 状态；destroyed 时自动清账（含补测定时器） */
+  track(wc) {
+    let st = this.states.get(wc.id);
+    if (st) return st;
+    st = { native: false, cssKey: null, measured: '', retries: 0 };
+    this.states.set(wc.id, st);
+    wc.once('destroyed', () => {
+      this.states.delete(wc.id);
+      this.devOpen.delete(wc.id);
+      this.clearRetry(wc.id);
+    });
+    return st;
   }
 
   /**
-   * 加载完成后再补几眼，只许「撤」不许「加」。
-   * 站点自己的深色主题常常是脚本在路上才刷上的：抖音的 html 背景在 1.3s 变黑，
-   * 但那会儿 dom-ready 还没到、采样也还没内容；等它画好再判一次，才不会留着一整页浅色。
-   * 只撤不加，所以对浅色站没有任何副作用（它本来就被 preload 反相了）。
+   * 首次导航前预热：about:blank 把渲染进程拉起来 → attach → 开原生覆盖。
+   * 必须在首个真实文档之前完成；在 did-start-loading 才 attach 实测要 427ms，
+   * 命令落不到新文档上，那一页整页保持浅色。
    */
-  scheduleSettle(wc) {
-    this.cancelSettle(wc);
-    const timers = [500, 1500, 3500].map((ms) => setTimeout(() => {
-      if (!this.active || wc.isDestroyed()) return;
-      if (!/^(https?|file):/i.test(wc.getURL() || '')) return;
-      wc.executeJavaScript(smartScript(true)).catch(() => {});
-    }, ms));
-    this.settleTimers.set(wc.id, timers);
+  async prime(wc) {
+    if (!wc || wc.isDestroyed() || !this.active) return false;
+    if (this.states.has(wc.id)) return true;
+    const st = this.track(wc);
+    try {
+      await wc.loadURL('about:blank');
+      if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+      await wc.debugger.sendCommand('Emulation.setAutoDarkModeOverride', { enabled: true });
+      st.native = true;
+      return true;
+    } catch (e) {
+      // 预热失败（调试器被占用 / 渲染进程没起来）：这一页按本色显示，不为了深色把页面卡住
+      console.warn(`[dark] 原生深色预热失败（wc ${wc.id}）: ${e && e.message}`);
+      this.states.delete(wc.id);
+      return false;
+    }
   }
 
-  cancelSettle(wc) {
-    const timers = this.settleTimers.get(wc.id);
-    if (!timers) return;
-    for (const t of timers) clearTimeout(t);
-    this.settleTimers.delete(wc.id);
+  /** 导航前按目标站点落一次覆盖开关：回退站关掉原生，免得和 CSS 反相叠着打架 */
+  async beforeNavigate(wc, url) {
+    if (!wc || wc.isDestroyed() || !this.active) return;
+    const st = this.states.get(wc.id);
+    if (!st) return;
+    this.clearRetry(wc.id);
+    const fallback = this.isFallback(url);
+    await this.setNative(wc, !fallback);
+    if (!fallback) this.removeCss(wc);
+    st.measured = '';
+    st.retries = 0;
   }
 
-  remove(wc) {
+  /** 页面停下 / SPA 路由后同步一次；measure=true 时截一帧判断原生有没有压黑 */
+  async evaluate(wc, { measure = false } = {}) {
     if (!wc || wc.isDestroyed()) return;
-    // 撤这一向有 CDP 兜底：DOM 域删节点不需要脚本，所以关着脚本也能立刻还它本色
-    wc.executeJavaScript(REMOVE_SCRIPT).catch(() => removeOverlayByCdp(wc));
+    const url = wc.getURL() || '';
+    if (!/^(https?|file):/i.test(url)) return;
+    if (!this.active) return this.teardown(wc);
+    // 没有状态说明预热失败过（后台视图/调试器被占）：这里补建一份，至少让这一页变深，
+    // 代价是晚一帧（首屏已经画出来了）
+    const st = this.states.get(wc.id) || this.track(wc);
+
+    if (this.isFallback(url)) {
+      await this.setNative(wc, false);
+      this.insertCss(wc);
+      return;
+    }
+
+    await this.setNative(wc, true);
+    this.removeCss(wc);
+    if (!measure || st.measured === url) return;
+    st.measured = url;
+    const lum = await this.pageLum(wc);
+    if (wc.isDestroyed() || wc.getURL() !== url || !this.active) return;
+    if (lum == null) {
+      // 后台标签截不到帧 / 视图还没画：切到前台再量。最多补两次，别无限重排
+      if (st.retries < 2) {
+        st.retries += 1;
+        this.retryLater(wc, url);
+      }
+      return;
+    }
+    if (lum <= BRIGHT_LIMIT) return;
+    const origin = originOf(url);
+    if (!origin) return;
+    this.fallbackOrigins.add(origin);
+    console.log(`[dark] ${origin} 原生没压黑（平均亮度 ${lum}），本会话改用 CSS 反相`);
+    await this.setNative(wc, false);
+    this.insertCss(wc);
+    // 回退站不再需要调试器，交还出去（这个标签的 DevTools 就能用了）
+    if (this.store.settings.data.javaScriptEnabled !== false && wc.debugger.isAttached()) {
+      try { wc.debugger.detach(); } catch (_) { /* noop */ }
+    }
+  }
+
+  /** 主题 / 设置变了：重算这一页（可能要从无到有地打开原生覆盖） */
+  async refresh(wc) {
+    if (!wc || wc.isDestroyed()) return;
+    const url = wc.getURL() || '';
+    if (!/^(https?|file):/i.test(url)) return;
+    if (!this.active) return this.teardown(wc);
+    this.track(wc);
+    await this.evaluate(wc, { measure: true });
+  }
+
+  /** 主题切回浅色 / 关掉强制深色：撤覆盖、撤样式，交还本色 */
+  async teardown(wc) {
+    if (!wc || wc.isDestroyed()) return;
+    this.clearRetry(wc.id);
+    this.removeCss(wc);
+    const st = this.states.get(wc.id);
+    if (st) await this.setNative(wc, false);
+    this.states.delete(wc.id);
+    this.devOpen.delete(wc.id);
+  }
+
+  /** 开 DevTools 前让出调试器（页面会恢复浅色，关掉 DevTools 后 resume 再压回去） */
+  async suspend(wc) {
+    if (!wc || wc.isDestroyed()) return false;
+    const st = this.states.get(wc.id);
+    if (!st || !wc.debugger.isAttached()) return false;
+    try { await wc.debugger.sendCommand('Emulation.setAutoDarkModeOverride', { enabled: false }); } catch (_) { /* noop */ }
+    st.native = false;
+    this.devOpen.add(wc.id);
+    try { wc.debugger.detach(); } catch (_) { /* noop */ }
+    return true;
+  }
+
+  async resume(wc) {
+    if (!wc || wc.isDestroyed() || !this.devOpen.delete(wc.id)) return;
+    if (!this.active) return;
+    const st = this.states.get(wc.id);
+    if (!st) return;
+    await this.setNative(wc, !this.isFallback(wc.getURL()));
+    if (this.isFallback(wc.getURL())) this.insertCss(wc);
+  }
+
+  /** ===== 内部 ===== */
+
+  async setNative(wc, on) {
+    const st = this.states.get(wc.id);
+    if (!st || st.native === on || this.devOpen.has(wc.id)) return false;
+    try {
+      if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+      await wc.debugger.sendCommand('Emulation.setAutoDarkModeOverride', { enabled: on });
+      st.native = on;
+      return true;
+    } catch (e) {
+      console.warn(`[dark] 切换原生深色失败（wc ${wc.id}）: ${e && e.message}`);
+      return false;
+    }
+  }
+
+  insertCss(wc) {
+    const st = this.states.get(wc.id);
+    if (!st || st.cssKey) return;
+    wc.insertCSS(DARK_CSS).then((key) => {
+      if (wc.isDestroyed()) return;
+      if (this.states.get(wc.id) === st) st.cssKey = key;
+      else wc.removeInsertedCSS(key).catch(() => {});
+    }).catch(() => {});
+  }
+
+  removeCss(wc) {
+    const st = this.states.get(wc.id);
+    if (!st || !st.cssKey) return;
+    const key = st.cssKey;
+    st.cssKey = null;
+    if (!wc.isDestroyed()) wc.removeInsertedCSS(key).catch(() => {});
+  }
+
+  /** 整页平均亮度（0-255）。后台标签 / 视图没画出来时返回 null */
+  async pageLum(wc) {
+    try {
+      const img = await wc.capturePage();
+      if (!img || !img.getSize().width) return null;
+      const buf = img.resize({ width: 200 }).getBitmap();
+      if (!buf.length) return null;
+      let sum = 0;
+      for (let i = 0; i < buf.length; i += 4) {
+        sum += 0.2126 * buf[i + 2] + 0.7152 * buf[i + 1] + 0.0722 * buf[i];
+      }
+      return Math.round(sum / (buf.length / 4));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  retryLater(wc, url) {
+    if (this.retryTimers.has(wc.id)) return;
+    const t = setTimeout(() => {
+      this.retryTimers.delete(wc.id);
+      if (wc.isDestroyed() || !this.active || wc.getURL() !== url) return;
+      const st = this.states.get(wc.id);
+      if (!st) return;
+      st.measured = '';
+      this.evaluate(wc, { measure: true }).catch(() => {});
+    }, 800);
+    this.retryTimers.set(wc.id, t);
+  }
+
+  clearRetry(id) {
+    const t = this.retryTimers.get(id);
+    if (!t) return;
+    clearTimeout(t);
+    this.retryTimers.delete(id);
   }
 }
 
-module.exports = { DarkMode };
+module.exports = { DarkMode, DARK_CSS, STYLE_ID };
